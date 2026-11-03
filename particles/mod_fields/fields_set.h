@@ -166,6 +166,48 @@ struct fields_set {
     EB_from_psiU(1.0/R, phys().F0, t_norm,
                  P_R(0), P_Z(0), P_R(1), P_Z(1), P_phi(1), psi_time, E, B);
   } // calc_EBpsiU_reduced
+
+  /**
+   * The magnetic field alone: calc_EBpsiU_reduced with psi as the only
+   * variable. B needs psi's (R,Z) derivatives and the geometry, and those
+   * interpolate variable by variable, so this B is bit-identical to the one
+   * calc_EBpsiU_reduced returns, for half the interpolation.
+   *
+   * @param time   time to interpolate at, SI
+   * @param ie     element index into element_list
+   * @param s, t   element-local coordinates
+   * @param phi    toroidal angle
+   * @param[out] B magnetic field [T]
+   */
+  template<class OutView>
+  JGX_HD void calc_B_reduced(const double time, const std::size_t ie,
+                             const double s, const double t, const double phi,
+                             OutView B) const {
+    constexpr int n_v = 1;  /* psi */
+    const std::size_t pe[1] = { static_cast<std::size_t>(n_v) };
+
+    const std::int32_t iv_[n_v] = { 0 };
+    const jgx::view<const std::int32_t, 1> i_v(iv_, pe);
+
+    Real P_[n_v], P_s_[n_v], P_t_[n_v], P_phi_[n_v], P_time_[n_v];
+    const jgx::view<Real, 1> P(P_, pe), P_s(P_s_, pe), P_t(P_t_, pe);
+    const jgx::view<Real, 1> P_phi(P_phi_, pe), P_time(P_time_, pe);
+
+    double R, R_s, R_t, Z, Z_s, Z_t;
+    interp.interp_PRZ(element_list, node_list, time, ie, i_v, n_v,
+                      s, t, phi, P, P_s, P_t, P_phi, P_time,
+                      R, R_s, R_t, Z, Z_s, Z_t);
+
+    Real P_R_[n_v], P_Z_[n_v];
+    const jgx::view<Real, 1> P_R(P_R_, pe), P_Z(P_Z_, pe);
+    grad_st_to_RZ(n_v, P_s, P_t, R_s, R_t, Z_s, Z_t, P_R, P_Z);
+
+    /* the B half of EB_from_psiU */
+    const double R_inv = 1.0/R;
+    B(0) =  P_Z(0)*R_inv;
+    B(1) = -P_R(0)*R_inv;
+    B(2) =  phys().F0*R_inv;
+  } // calc_B_reduced
 };
 
 template <class Interp> using fields_set_aos = fields_set<layout_stride, Interp>;

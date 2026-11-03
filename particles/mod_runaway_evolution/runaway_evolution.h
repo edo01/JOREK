@@ -91,10 +91,9 @@ struct re_projection {
  * The field-dependent half of one particle's projection: everything up to and
  * including the velocity moments.
  *
- * The field evaluation is calc_EBpsiU_reduced. Only B is read here, and a
- * psi-only variant would give a bit-identical B for half the interpolation --
- * but the run this targets has the electric field on, and keeping one field
- * entry point means the projection and the push cannot drift apart.
+ * Only B enters the moments, so the field evaluation is calc_B_reduced, the
+ * psi-only half of calc_EBpsiU_reduced (the Fortran calls the full one; the B is
+ * bit-identical).
  *
  * @param part, ip  the particle set and the particle in it
  * @param fields    the grid and the interpolation strategy
@@ -128,13 +127,11 @@ JGX_HD inline re_projection re_project(const PS& part, const std::size_t ip,
     double cylindrical_velocity[3];
     for (int c = 0; c < 3; ++c) cylindrical_velocity[c] = cylindrical_momentum[c]/v_scale;
 
-    double E_[3], B_[3];
+    double B_[3];
     const std::size_t ve[1] = { 3 };
-    const jgx::view<double, 1> E(E_, ve), B(B_, ve);
-    double psi_, U_;
-    fields.calc_EBpsiU_reduced(time, static_cast<std::size_t>(pr.i_elm) - 1,
-                               pr.s, pr.t, pr.phi, E, B, psi_, U_);
-    (void)E_; (void)psi_; (void)U_;  /* only B enters the moments */
+    const jgx::view<double, 1> B(B_, ve);
+    fields.calc_B_reduced(time, static_cast<std::size_t>(pr.i_elm) - 1,
+                          pr.s, pr.t, pr.phi, B);
 
     const double B_mag = std::sqrt(B_[0]*B_[0] + B_[1]*B_[1] + B_[2]*B_[2]);
     double B_norm2[3];
