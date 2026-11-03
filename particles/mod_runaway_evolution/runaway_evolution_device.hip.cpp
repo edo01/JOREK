@@ -114,9 +114,13 @@ constexpr int kShVW = (kNVar) | 1;
  * half warp is 16 consecutive doubles. Threads past kUnits only help fill the
  * tile; the block is at least kAccGMin wide so that the fill keeps one lane per
  * particle.
+ *
+ * Two harmonics per thread at n_tor >= 15: a 128-thread block instead of 256,
+ * so more blocks share an SM and one block's barriers hide behind the others'
+ * (measured at n_tor = 15 only; more than two lose on registers).
  */
 constexpr int      kNM        = kNDeg * kNVtx;
-constexpr int      kKT        = 1;
+constexpr int      kKT        = kNTor >= 15 ? 2 : 1;
 constexpr int      kChunks    = (kNTor + kKT - 1) / kKT;
 constexpr int      kUnits     = kNM * kChunks;
 constexpr unsigned kAccGMin   = 128;
@@ -725,6 +729,28 @@ __global__ JGX_BOUNDS_STAGE void proj_stage_kernel(part_set part, fields_folded 
   stg_jPhi [ip] = pr.m_jPhi  * pr.weight;
 }
 
+/* The toroidal harmonics of interp::mode_moivre_explicit for modes 1..kNMode,
+ * each pair from one sincos: the values cos and sin give. */
+template<class View>
+__device__ inline void acc_modes(const double phi, View HZ) {
+  for (int i = 1; i <= kNMode; ++i) {
+    const double phase = static_cast<double>(JGX_N_PERIOD*i)*phi;
+    double s, c;
+    sincos(phase, &s, &c);
+    HZ(2*i - 1) = c;
+    HZ(2*i    ) = s;
+  }
+}
+
+/* A line brought to L2 without a register to hold it (NVIDIA; a no-op elsewhere). */
+__device__ inline void prefetch_l2(const void* p) {
+#if defined(__HIP_PLATFORM_NVIDIA__) && defined(__CUDA_ARCH__)
+  asm volatile("prefetch.L2 [%0];" :: "l"(p));
+#else
+  (void)p;
+#endif
+}
+
 /* Projection, phase two: one block per element, one thread per (nm, chunk of
  * kKT harmonics).
  *
@@ -741,6 +767,9 @@ __global__ JGX_BOUNDS_STAGE void proj_stage_kernel(part_set part, fields_folded 
  * The running sum spans the whole run, which can be thousands of particles, while
  * one tile contributes a small slice of it -- so the tile partials go in with
  * Kahan compensation rather than a plain +=.
+ *
+ * JGX-DEVICE-DIFF: the host deposits every particle into the cells directly, so
+ * the tile sums round differently from the host's feedback.
  */
 __global__ void proj_accumulate_kernel(part_set part, fields_set fields,
                                        const int* __restrict__ run_start,
@@ -774,6 +803,18 @@ __global__ void proj_accumulate_kernel(part_set part, fields_set fields,
 #pragma unroll
     for (int v = 0; v < kNVar; ++v) { acc[k][v] = 0.0; cmp[k][v] = 0.0; }
 
+  /* What the final += reads, brought to L2 before the tile loop hides its latency. */
+  if (mine) {
+    prefetch_l2(&fields.element_list.size(ie, static_cast<std::size_t>(m), static_cast<std::size_t>(n)));
+#pragma unroll
+    for (int k = 0; k < kKT; ++k) {
+      if (it0 + k >= kNTor) continue;
+      prefetch_l2(&rhs(n, m, ie, it0 + k, idx.P_par));
+      prefetch_l2(&rhs(n, m, ie, it0 + k, idx.P_perp));
+      prefetch_l2(&rhs(n, m, ie, it0 + k, idx.j_Phi));
+    }
+  }
+
   for (int base = 0; base < cnt; base += kProjTile) {
     const int tile = min(kProjTile, cnt - base);
 
@@ -790,11 +831,11 @@ __global__ void proj_accumulate_kernel(part_set part, fields_set fields,
       /* HH is (degree, vertex) with a vertex stride of 4 = n_vertex_max, which
        * is the nm ordering phase (b) indexes, so the row is filled in place. */
       basisfunctions::basisfunctions_2D_0_T(part.st(p, 0), part.st(p, 1), HH);
-      interp::mode_moivre_explicit(part.x(p, 2), HZ, JGX_N_TOR, JGX_N_PERIOD);
-
       sh_vw[q][0] = stg_Ppar [p];
       sh_vw[q][1] = stg_Pperp[p];
       sh_vw[q][2] = stg_jPhi [p];
+      HZ(0) = 1.0;
+      acc_modes(part.x(p, 2), HZ);
     }
     __syncthreads();
 
