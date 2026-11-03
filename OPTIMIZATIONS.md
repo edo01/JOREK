@@ -10,8 +10,11 @@
 7. the deferral, smreg and the 64-register caps;
 8. the accumulate fill and block.
 
-**Status (2026-11-03): written, not built or run yet.** Commits 5, 6 and 7 are meant to be bitwise the measured rungs L13, L16
-and L17; commit 8 adds the accumulate change measured on L24.
+**Status (2026-11-03): built and validated on pitagora** (jobs 2770957 GPU, 2770958 CPU; perfdb rung `CL`).
+- **n15:** bitwise L16 = L24 `sc_pf2` (particle state, 0 rows differing; step-1 energies identical).
+- **n1/n3/n7 vs L13:** 837 of 1e7 particles differ, up to 1e-8 relative in `st`, with identical energies. The same particles
+  differ at every n_tor, which points at the split push's search path against L13's monolithic push; the origin is not yet
+  verified.
 
 The measured series is on `perf/jgx-optimized` (up to `shmamd`), plus the laptop patches `memory/perfdb/series/0018..0027`. The long
 version of this file, with every rung, the Viper table and the kernel breakdowns, is in laptop
@@ -34,11 +37,14 @@ version of this file, with every rung, the Viper table and the kernel breakdowns
 | L13 (+ fold) | ≈ 14.62 ¹ | ≈ 15.29 ¹ | 17.82 | 27.41 |
 | L16 (+ slots, NSHM 0, cap 128) | — | — | 17.87 | 23.19 |
 | L17 (+ deferral, smreg bit 0, cap 64) | not run | not run | not run | 21.64 (3.30× C0) |
-| **kept set** (L17 + accumulate sincos / KT 2 / L2 prefetch) | not run | not run | not run | **≈ 20.1 expected** ² |
+| **kept set, branch `perf/jgx-clean`** | **12.75** | **13.78** | **15.85** | **19.86** (3.60× C0) |
+| kept set vs best previous, same allocation | −12.8 % vs L13 | −9.9 % vs L13 | −11.0 % vs L13 | −8.3 % vs L17 |
 
 ¹ Derived: L12 × the fold change measured in the same campaign (−5.1 / −12.0 %).
-² Not measured in this configuration. The accumulate change measured −5.8 % on L22 graph tf1 (20.96 → 19.75 s, job 2770377), where
-the overlap hid about 1/4 of the kernel saving; without the overlap about −1.6 s is expected.
+
+The kept set at n15 (19.86 s) is 5.3 % faster than L22 graph tf1 (20.98 s, another allocation), the best double-precision build
+of the series, and level with L24 graph tf1 `sc_pf2` (19.75 s) without the graph and the tor-first stage. In job 2770957 the
+two repeats agree to 0.2 % (19.88 / 19.84 s).
 
 - **TM-ax** (C0 → L10): 2.461 → 1.413, 2.791 → 1.834, 4.291 → 2.480, 7.167 → 3.916 s. Fold vs L12: +1 / −11 / −15 / −18 %. Nothing
   after L14 was run on TM-ax.
@@ -63,7 +69,7 @@ the overlap hid about 1/4 of the kernel saving; without the overlap about −1.6
 |---|---|---|---|
 | `iter 32` (namelist) | `find_RZ_nearby_iter = 32` | JET −4.4 / −1.9 / −0.3 / −0.0 % | changes results (fallback path) |
 | `scatter` | post-sort record move, one thread per record, typed copies (`jgx_pack_hip.hip.cpp`) | −9.8 / −8.7 / −6.9 / −4.1 % | bitwise (moves) |
-| `fac` / `facproj` | cubic basis as a tensor product of 1-D factors (16 live numbers instead of 48); one function in `basisfunctions.h`, used by the CPU and the device | L3 −14 / −9 / −19 / −25 %, L9 −7 / −2 / −2 / −4 % | round-off vs the 48-entry basis, also for the CPU and the Fortran `interp_*_1` facades |
+| `fac` / `facproj` | cubic basis as a tensor product of 1-D factors (16 live numbers instead of 48); one function in `basisfunctions.h`, used by the CPU and the device | L3 −14 / −9 / −19 / −25 %, L9 −7 / −2 / −2 / −4 % | round-off vs the 48-entry basis, also for the CPU and the Fortran `interp_*_1` facades (CPU host vs C0: median 1e-14, step-1 energies identical) |
 | psi-only B (`bonly`) | the projection evaluates psi only (`calc_B_reduced`) | neutral alone (L4) | bitwise (B) |
 | launch bounds | per-kernel caps (stage, s2a, Newton s1/s3); 64 registers at n15 | L2 −2 / −4 / −9 / −1 %; part of L17 | bitwise (caps 64–128 all = L16) |
 | `accg`, KT 1 | accumulate as a register-tiled outer product; element-contiguous device feedback buffer | −0.9 / −7.2 / −13.3 / −15.2 % (accumulate −57 % at n15) | bitwise (0 differing cells) |
@@ -133,8 +139,11 @@ Viper ran only L0–L10, with the same cases.
 
 ## TODO
 
-- **Low n_tor:** a monolithic push if the split push turns out slower at n1/n3. Run the kept set at n1/n3/n7 against L13 in the
-  same allocation.
+- **Low n_tor:** done, no monolithic push needed. The kept set beats L13's monolithic push by 10–13 % at n1/n3/n7.
+- **837 particles vs L13 at n1/n3/n7:** locate the difference. First pcheck L13 vs L16 at n15 to see whether it comes from the
+  split push itself.
+- **CPU bitwise:** the perfdb CPU builds use Intel's default fp-model (fast), so the CPU path is round-off against both L9 and C0.
+  A bitwise check needs `-fp-model precise` builds.
 - **Accumulate:** check KT 2 at n_tor ≤ 7. After the sincos change the sum (shared-load bound) is the largest share.
 - **Stage and s2a:** one `sincos` per mode there as well (not measured).
 - **Stage:** it loses 4 % with the shared-memory harmonics. Try a per-kernel smreg.
