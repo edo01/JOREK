@@ -66,22 +66,40 @@ constexpr unsigned kBlock = 256;             /* the per-particle kernels */
 
 /* Launch bounds of the per-particle kernels: the stage, the push's field kernels
  * (s2a, s2b) and its two searches (s1, s3). The second argument is the minimum
- * number of resident blocks per SM on NVIDIA and of waves per SIMD on AMD; it
- * caps the registers, 4 blocks of 256 threads = 64 registers on an H100. The
- * best cap depends on the kernel, n_tor and the vendor (perfdb; 4 measured at
- * n_tor = 15 on H100), and none of them changes the results. */
+ * number of resident blocks per SM on NVIDIA, 4 blocks of 256 threads = 64
+ * registers on an H100 (measured at n_tor = 15). On AMD it is the minimum number
+ * of waves per SIMD, and the block size alone (0: no second argument) is what
+ * removed the default 128-VGPR cap's spills on MI300A. The best cap depends on
+ * the kernel, n_tor and the vendor (perfdb); none of them changes the results. */
+#if defined(__HIP_PLATFORM_AMD__)
+#define JGX_LB_DEFAULT 0
+#else
+#define JGX_LB_DEFAULT 4
+#endif
 #ifndef JGX_LB_STAGE
-#define JGX_LB_STAGE 4
+#define JGX_LB_STAGE JGX_LB_DEFAULT
 #endif
 #ifndef JGX_LB_PUSH
-#define JGX_LB_PUSH 4
+#define JGX_LB_PUSH JGX_LB_DEFAULT
 #endif
 #ifndef JGX_LB_NEWTON
 #define JGX_LB_NEWTON JGX_LB_PUSH
 #endif
+#if JGX_LB_STAGE > 0
 #define JGX_BOUNDS_STAGE  __launch_bounds__(kBlock, JGX_LB_STAGE)
+#else
+#define JGX_BOUNDS_STAGE  __launch_bounds__(kBlock)
+#endif
+#if JGX_LB_PUSH > 0
 #define JGX_BOUNDS_PUSH   __launch_bounds__(kBlock, JGX_LB_PUSH)
+#else
+#define JGX_BOUNDS_PUSH   __launch_bounds__(kBlock)
+#endif
+#if JGX_LB_NEWTON > 0
 #define JGX_BOUNDS_NEWTON __launch_bounds__(kBlock, JGX_LB_NEWTON)
+#else
+#define JGX_BOUNDS_NEWTON __launch_bounds__(kBlock)
+#endif
 
 /* Particles whose factor vectors are held in shared memory at once. The runs are
  * n_particles/n_elements long, about a hundred per rank at production sizes, so

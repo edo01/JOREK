@@ -117,7 +117,7 @@ from the host are tagged `JGX-DEVICE-DIFF:` there (the fold, the accumulate's ti
 
 | switch | default | meaning |
 |---|---|---|
-| `JGX_LB_STAGE`, `JGX_LB_PUSH`, `JGX_LB_NEWTON` | per n_tor; NVIDIA n15: 4 / 4 / 4 (64 registers); n_tor ≤ 7 to be set from a measurement | second `__launch_bounds__` argument: blocks per SM on NVIDIA, minimum waves per SIMD on ROCm (2 is a no-op on gfx942) |
+| `JGX_LB_STAGE`, `JGX_LB_PUSH`, `JGX_LB_NEWTON` | NVIDIA 4 / 4 / 4 (64 registers, measured at n15; n_tor ≤ 7 to be checked); AMD 0 (block size only) | second `__launch_bounds__` argument: blocks per SM on NVIDIA, minimum waves per SIMD on ROCm (2 is a no-op on gfx942); 0 = none |
 
 Every other former `-D` knob is a constant.
 
