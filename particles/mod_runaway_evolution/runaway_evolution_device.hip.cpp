@@ -112,6 +112,225 @@ constexpr unsigned kAccGBlock = ((kUnits + 31) / 32) * 32 > kAccGMin
 /* (n, m, i_tor, var) fastest-first inside one element, elements outermost. */
 using rhs_view_acc = jgx::view<double, 5, jgx::layout_perm<0, 1, 3, 4, 2>>;
 
+/* --- the time interpolation folded into the coefficients ------------------
+ *
+ * Every field evaluation interpolates linearly in time between the two restart
+ * files: P(t) = SUM values*basis - df(t) * SUM deltas*basis, with df a function
+ * of t alone. Within one call t never changes -- the stage evaluates at `time`
+ * and the push at `time + dt/2` for every substep (evolve_RE, as the Fortran) --
+ * so the launcher folds C = values - df*deltas once per call for each of the two
+ * times, and the evaluations read C instead of values and deltas: half the
+ * coefficient loads, and two running sums per harmonic instead of four. psi's
+ * deltas stay, repacked, for psi_time.
+ *
+ * C is (kt, kf, v, iv) fastest-first, v in {psi, U}: one vertex's harmonics are
+ * contiguous, where the node set has them n_nodes apart.
+ *
+ * JGX-DEVICE-DIFF: (a - df*d)*z rounds differently from the host's
+ * a*z - df*(d*z), so the device fields differ from the host's in the last bits.
+ */
+static_assert(JGX_N_ORDER == 3, "the folded evaluation uses the factored cubic basis");
+constexpr int kNFold = 2;   /* psi, U: variables 0 and 1, as calc_EBpsiU_reduced's i_v */
+
+/* The toroidal series of sincosperiod_moivre_explicit kept as one cos/sin pair
+ * per mode and expanded on demand: hz(kt) and dhz(kt) are HZ(kt) and dHZ(kt)
+ * bit for bit, from 2(n_mode+1) live numbers instead of 2 n_tor. */
+struct tor_modes {
+  static constexpr int n_mode = (kNTor - 1)/2;
+  double c[n_mode + 1], s[n_mode + 1];
+  JGX_HD explicit tor_modes(const double phi) {
+    c[0] = 1.0; s[0] = 0.0;
+    for (int i = 1; i <= n_mode; ++i) {
+      const double phase = static_cast<double>(JGX_N_PERIOD*i)*phi;
+      c[i] = cos(phase);
+      s[i] = sin(phase);
+    }
+  }
+  JGX_HD double hz(const int kt) const {
+    if (kt == 0) return 1.0;
+    const int i = (kt + 1)/2;
+    return (kt & 1) ? c[i] : s[i];
+  }
+  JGX_HD double dhz(const int kt) const {
+    if (kt == 0) return 0.0;
+    const int    i = (kt + 1)/2;
+    const double n = static_cast<double>(JGX_N_PERIOD*i);
+    return (kt & 1) ? -n*s[i] : n*c[i];
+  }
+};
+
+using el_set_t = decltype(fields_set::element_list);
+using nd_set_t = decltype(fields_set::node_list);
+
+/* Where an evaluation reads its element's coefficients. vertex(kv) returns the
+ * handle the other accessors take; geo() gives the size and the geometry already
+ * multiplied by it, x*size, the product every reader forms. */
+struct coef_global {
+  const el_set_t& el;
+  const nd_set_t& nd;
+  const double*   C;
+  const double*   D;
+  std::size_t     ie;
+  JGX_HD std::size_t vertex(const int kv) const {
+    return static_cast<std::size_t>(el.vertex(ie, kv)) - 1;   /* 1-based in the mesh */
+  }
+  JGX_HD void geo(const std::size_t iv, const int kv, const int kf,
+                  double& sz, double& xR, double& xZ) const {
+    sz = el.size(ie, kv, kf);
+    xR = nd.x(iv, 0, kf, 0) * sz;
+    xZ = nd.x(iv, 0, kf, 1) * sz;
+  }
+  JGX_HD const double* c(const std::size_t iv, const int v, const int kf) const {
+    return C + ((iv*kNFold + static_cast<std::size_t>(v))*kNDeg + static_cast<std::size_t>(kf))*kNTor;
+  }
+  JGX_HD const double* d(const std::size_t iv, const int kf) const {
+    return D + (iv*kNDeg + static_cast<std::size_t>(kf))*kNTor;
+  }
+};
+
+/* The vertex/degree walk both evaluations share: geometry, then the per-variable
+ * toroidal sums through `body(vh, kf, sz, h, hs, ht)`. */
+template<class Src, class Body>
+JGX_HD inline void folded_walk(const Src& src, const double s, const double t,
+                               double& R, double& R_s, double& R_t,
+                               double& Z, double& Z_s, double& Z_t, Body body) {
+  const basisfunctions::basisfunctions_2D_1_factored H(s, t);
+  R = R_s = R_t = Z = Z_s = Z_t = 0.0;
+  for (int kv = 0; kv < kNVtx; ++kv) {
+    const auto vh = src.vertex(kv);
+    for (int kf = 0; kf < kNDeg; ++kf) {
+      double sz, xR, xZ;
+      src.geo(vh, kv, kf, sz, xR, xZ);
+      double h, hs, ht;
+      H(kv, kf, h, hs, ht);
+      R += xR * h;   R_s += xR * hs;  R_t += xR * ht;
+      Z += xZ * h;   Z_s += xZ * hs;  Z_t += xZ * ht;
+      body(vh, kf, sz, h, hs, ht);
+    }
+  }
+}
+
+/* calc_B_reduced from folded coefficients: psi's s/t derivatives only. */
+template<class Src, class OutView>
+JGX_HD inline void folded_B(const Src& src, const double s, const double t, const double phi,
+                            OutView B) {
+  double R, R_s, R_t, Z, Z_s, Z_t, ps = 0.0, pt = 0.0;
+  const tor_modes tm(phi);
+  folded_walk(src, s, t, R, R_s, R_t, Z, Z_s, Z_t,
+       [&](auto vh, int kf, double sz, double, double hs, double ht) {
+         const double* c = src.c(vh, 0, kf);
+         double v = 0.0;
+         for (int kt = 0; kt < kNTor; ++kt) v += c[kt] * tm.hz(kt);
+         v *= sz;
+         ps += v * hs;  pt += v * ht;
+       });
+  const double inv = 1.0/jorek::jac(R_s, R_t, Z_s, Z_t);
+  const double P_R = (  ps*Z_t - pt*Z_s ) * inv;
+  const double P_Z = (- ps*R_t + pt*R_s ) * inv;
+  const double R_inv = 1.0/R;
+  B(0) =  P_Z*R_inv;
+  B(1) = -P_R*R_inv;
+  B(2) =  jorek::phys().F0*R_inv;
+}
+
+/* calc_EBpsiU_reduced from folded coefficients. */
+template<class Src, class Interp, class OutView>
+JGX_HD inline void folded_EB(const Src& src, const Interp& interp,
+                             const double s, const double t, const double phi,
+                             OutView E, OutView B, double& psi, double& U) {
+  const double t_jorek = jorek::phys().t_jorek;
+  const bool   want_pt = t_jorek > 0.0 && !interp.flag_zero_dpsidt;
+  double R, R_s, R_t, Z, Z_s, Z_t;
+  double p0 = 0.0, p0s = 0.0, p0t = 0.0, pd0 = 0.0;
+  double p1 = 0.0, p1s = 0.0, p1t = 0.0, p1p = 0.0;
+  const tor_modes tm(phi);
+  folded_walk(src, s, t, R, R_s, R_t, Z, Z_s, Z_t,
+       [&](auto vh, int kf, double sz, double h, double hs, double ht) {
+         const double* c0 = src.c(vh, 0, kf);
+         const double* c1 = src.c(vh, 1, kf);
+         double v0 = 0.0, v1 = 0.0, vp1 = 0.0;
+         for (int kt = 0; kt < kNTor; ++kt) {
+           const double z = tm.hz(kt), dz = tm.dhz(kt);
+           v0  += c0[kt] * z;
+           v1  += c1[kt] * z;
+           vp1 += c1[kt] * dz;
+         }
+         v0 *= sz; v1 *= sz; vp1 *= sz;
+         p0 += v0 * h;  p0s += v0 * hs;  p0t += v0 * ht;
+         p1 += v1 * h;  p1s += v1 * hs;  p1t += v1 * ht;  p1p += vp1 * h;
+         if (want_pt) {
+           const double* d0 = src.d(vh, kf);
+           double w0 = 0.0;
+           for (int kt = 0; kt < kNTor; ++kt) w0 += d0[kt] * tm.hz(kt);
+           pd0 += (w0 * sz) * h;
+         }
+       });
+  double psi_time = 0.0;
+  if (want_pt) {
+    const double dt = (fabs(interp.time_now - interp.time_prev) > 1e-10 && !interp.is_static)
+                    ? 1.0/(interp.time_now - interp.time_prev) : 1.0/t_jorek;
+    psi_time = pd0*dt;
+  }
+  const double inv = 1.0/jorek::jac(R_s, R_t, Z_s, Z_t);
+  const double t_norm = jorek::phys().t_norm;
+  psi = p0;
+  U   = p1/t_norm;
+  jorek::EB_from_psiU(1.0/R, jorek::phys().F0, t_norm,
+                      (  p0s*Z_t - p0t*Z_s ) * inv, (- p0s*R_t + p0t*R_s ) * inv,
+                      (  p1s*Z_t - p1t*Z_s ) * inv, (- p1s*R_t + p1t*R_s ) * inv,
+                      p1p, psi_time, E, B);
+}
+
+/* The field set the device kernels see: the mesh, plus the coefficients folded
+ * at this set's time. */
+struct fields_folded {
+  el_set_t                     element_list;
+  nd_set_t                     node_list;
+  decltype(fields_set::interp) interp;
+  const double* C = nullptr;   /* folded at this set's time */
+  const double* D = nullptr;   /* psi's deltas, (kt, kf, iv) */
+
+  JGX_HD coef_global at(const std::size_t ie) const {
+    return coef_global{element_list, node_list, C, D, ie};
+  }
+  template<class OutView>
+  JGX_HD void calc_B_reduced(const double /*time: the fold's*/, const std::size_t ie,
+                             const double s, const double t, const double phi,
+                             OutView B) const {
+    folded_B(at(ie), s, t, phi, B);
+  }
+  template<class OutView>
+  JGX_HD void calc_EBpsiU_reduced(const double /*time: the fold's*/, const std::size_t ie,
+                                  const double s, const double t, const double phi,
+                                  OutView E, OutView B, double& psi, double& U) const {
+    folded_EB(at(ie), interp, s, t, phi, E, B, psi, U);
+  }
+};
+
+/* C = values - df*deltas for psi and U at time t (df as interp_PRZ computes it),
+ * and, when D is given, psi's deltas repacked (kt, kf, iv). Once per call. */
+__global__ void fold_kernel(const nd_set_t nd, const decltype(fields_set::interp) in,
+                            const double t, double* __restrict__ C, double* __restrict__ D,
+                            const std::size_t n_nodes) {
+  const std::size_t idx = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
+  if (idx >= n_nodes * kNFold * kNDeg * kNTor) return;
+  std::size_t r = idx;
+  const int kt = static_cast<int>(r % kNTor); r /= kNTor;
+  const int kf = static_cast<int>(r % kNDeg); r /= kNDeg;
+  const int v  = static_cast<int>(r % kNFold);
+  const std::size_t iv = r / kNFold;
+  const double a = nd.values(iv, kt, kf, v);
+  const double d = nd.deltas(iv, kt, kf, v);
+  double c = a;
+  if (jorek::phys().t_jorek > 0.0 && fabs(in.time_now - in.time_prev) > 1e-10 && !in.is_static) {
+    const double dt = 1.0/(in.time_now - in.time_prev);
+    const double df = (in.time_now - t)*dt;
+    c = a - df*d;
+  }
+  C[idx] = c;
+  if (D != nullptr && v == 0) D[(iv*kNDeg + static_cast<std::size_t>(kf))*kNTor + kt] = d;
+}
+
 /* The counting sort, the warp primitives and the two riders are
  * jgx/common/device_sort.h; brought into this namespace so the launches below
  * read as they did when the definitions were here. */
@@ -132,7 +351,7 @@ using jgx::scatter_index;
  * two needs no branch for it -- though it never reads one anyway, the lost run
  * being past the last element bin.
  */
-__global__ void proj_stage_kernel(part_set part, fields_set fields,
+__global__ void proj_stage_kernel(part_set part, fields_folded fields,
                                   double mass, double time,
                                   double* __restrict__ stg_Ppar,
                                   double* __restrict__ stg_Pperp,
@@ -272,7 +491,7 @@ __global__ void proj_accumulate_kernel(part_set part, fields_set fields,
  * accumulated by the time this launches, so there is no reader left to protect,
  * and the sort's own destination block is the only spare copy needed.
  */
-__global__ void push_kernel(part_set part, fields_set fields, double mass,
+__global__ void push_kernel(part_set part, fields_folded fields, double mass,
                             double time, double timestep, double phi_search,
                             diagnostics* diag) {
   const std::size_t ip = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
@@ -341,6 +560,22 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
       jorek::node_set_soa::from_soa(nd_pk.base(), *nd_desc, n_nodes),
       jorek::make_fields_interp_linear_set<double>(interp_base, *interp_desc));
 
+  /* --- the folded coefficients: once per call, the stage's time and the push's
+   * half-step time, constant over the substeps ---------------------------- */
+  const double t_push = time + 5.0e-1*timestep;   /* as the pusher's calc_EBpsiU_reduced */
+  const std::size_t n_fold = n_nodes * kNFold * kNDeg * kNTor;
+  const device_buffer fold_stage(n_fold * sizeof(double));
+  const device_buffer fold_push (n_fold * sizeof(double));
+  const device_buffer fold_dpsi (n_nodes * kNDeg * kNTor * sizeof(double));
+  fold_kernel<<<grid_for(n_fold, kBlock), kBlock>>>(fields.node_list, fields.interp, time,
+                                                    fold_stage.as<double>(), nullptr, n_nodes);
+  fold_kernel<<<grid_for(n_fold, kBlock), kBlock>>>(fields.node_list, fields.interp, t_push,
+                                                    fold_push.as<double>(), fold_dpsi.as<double>(), n_nodes);
+  const fields_folded f_stage{fields.element_list, fields.node_list, fields.interp,
+                              fold_stage.as<double>(), fold_dpsi.as<double>()};
+  const fields_folded f_push {fields.element_list, fields.node_list, fields.interp,
+                              fold_push.as<double>(),  fold_dpsi.as<double>()};
+
   /* --- the feedback array ------------------------------------------------- */
   /*
    * Zeroed rather than uploaded: the Fortran array is accumulated into across
@@ -404,7 +639,7 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
     curr = part_set::from_soa(curr_base, *part_desc, n_particles);
 
     /* (3, 4) project: stage, then accumulate atomic-free */
-    proj_stage_kernel<<<grid_p, kBlock>>>(curr, fields, mass, time,
+    proj_stage_kernel<<<grid_p, kBlock>>>(curr, f_stage, mass, time,
                                           stg_Ppar.as<double>(),
                                           stg_Pperp.as<double>(),
                                           stg_jPhi.as<double>());
@@ -414,7 +649,7 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
         rhs, proj);
 
     /* (5) push */
-    push_kernel<<<grid_p, kBlock>>>(curr, fields, mass, time, timestep,
+    push_kernel<<<grid_p, kBlock>>>(curr, f_push, mass, time, timestep,
                                     phi_search,
                                     static_cast<diagnostics*>(diag_buf.get()));
   }
