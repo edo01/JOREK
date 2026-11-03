@@ -767,6 +767,9 @@ __device__ inline void prefetch_l2(const void* p) {
  * The running sum spans the whole run, which can be thousands of particles, while
  * one tile contributes a small slice of it -- so the tile partials go in with
  * Kahan compensation rather than a plain +=.
+ *
+ * JGX-DEVICE-DIFF: the host deposits every particle into the cells directly, so
+ * the tile sums round differently from the host's feedback.
  */
 __global__ void proj_accumulate_kernel(part_set part, fields_set fields,
                                        const int* __restrict__ run_start,
