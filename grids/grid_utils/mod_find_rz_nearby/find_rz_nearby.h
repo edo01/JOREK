@@ -41,6 +41,25 @@ namespace find_rz_nearby
     }
 
     /**
+     * Where the Newton iteration reads the geometry: (R,Z) and their s/t
+     * derivatives at (s, t, p) in element ie (0-based). This one is the mesh
+     * itself, interp_RZP_1; a device launcher may hand find_RZ_nearby_geo a
+     * copy that gives the same numbers.
+     */
+    template<class ES, class NS>
+    struct mesh_geometry {
+        const ES& el;
+        const NS& nd;
+        JGX_HD void operator()(const std::size_t ie, const double s, const double t,
+                               const double p,
+                               double& R, double& R_s, double& R_t,
+                               double& Z, double& Z_s, double& Z_t) const {
+            double R_p, Z_p;
+            interp::interp_RZP_1(el, nd, ie, s, t, p, R, R_s, R_t, R_p, Z, Z_s, Z_t, Z_p);
+        }
+    };
+
+    /**
      * Auxiliary subroutine for find_RZ_nearby -- the geometry and the inverse
      * jacobian determinant at (st, p) in element i_elm.
      *
@@ -51,17 +70,14 @@ namespace find_rz_nearby
      *             threshold, and it clamps the inverse rather than the
      *             determinant.
      */
-    template<class ES, class NS>
-    JGX_HD inline void try_interp(const ES& el, const NS& nd, const int i_elm,
+    template<class Geo>
+    JGX_HD inline void try_interp(const Geo& geo, const int i_elm,
                                   const double st[2], const double p,
                                   double x[2],
                                   double& R_s, double& R_t, double& Z_s, double& Z_t,
                                   double& inv_st_jac_det) {
-        double R_p, Z_p;
-        interp::interp_RZP_1(el, nd, static_cast<std::size_t>(i_elm) - 1,
-                             st[0], st[1], p,
-                             x[0], R_s, R_t, R_p,
-                             x[1], Z_s, Z_t, Z_p);
+        geo(static_cast<std::size_t>(i_elm) - 1, st[0], st[1], p,
+            x[0], R_s, R_t, x[1], Z_s, Z_t);
 
         // Guard against the determinant being close to zero
         const double jac = R_s*Z_t - R_t*Z_s;
@@ -110,9 +126,13 @@ namespace find_rz_nearby
      *
      * @tparam Debug  compile in the edge-crossing consistency check that the
      *                Fortran guarded with #ifdef DEBUG. The shim decides.
+     *
+     * find_RZ_nearby_geo is the same search with the Newton iteration's geometry
+     * read through `geo` (see mesh_geometry); the neighbour walk and the global
+     * fallback still read el and nd. find_RZ_nearby passes the mesh's own.
      */
-    template<bool Debug, class ES, class NS>
-    JGX_HD inline void find_RZ_nearby(const ES& el, const NS& nd,
+    template<bool Debug, class ES, class NS, class Geo>
+    JGX_HD inline void find_RZ_nearby_geo(const ES& el, const NS& nd, const Geo& geo,
                                       const double R_old, const double Z_old,
                                       const double s_old, const double t_old,
                                       const int i_elm_old,
@@ -148,7 +168,7 @@ namespace find_rz_nearby
         double R_s, R_t, Z_s, Z_t, inv_st_jac_det;
         // Find the jacobian at the current s and t position. x_step is assigned
         // (R_old, Z_old) first in the Fortran, then immediately overwritten here.
-        try_interp(el, nd, i_elm_new, st_new, p, x_step, R_s, R_t, Z_s, Z_t, inv_st_jac_det);
+        try_interp(geo, i_elm_new, st_new, p, x_step, R_s, R_t, Z_s, Z_t, inv_st_jac_det);
 
         double err2 = (x_step[0]-x_new[0])*(x_step[0]-x_new[0])
                     + (x_step[1]-x_new[1])*(x_step[1]-x_new[1]);
@@ -179,7 +199,7 @@ namespace find_rz_nearby
                 st_new[1] += st_step[1]/fact;
 
                 if constexpr (Debug) {
-                    try_interp(el, nd, i_elm_new, st_new, p, x_tmp,
+                    try_interp(geo, i_elm_new, st_new, p, x_tmp,
                                R_s, R_t, Z_s, Z_t, inv_st_jac_det);
                 }
 
@@ -190,7 +210,7 @@ namespace find_rz_nearby
                 if (bad != 0 && bad_i_to == 0) { bad_i_from = i_elm_tmp; bad_i_to = bad; }
 
                 if (i_elm_new < 0) {
-                    find_rz::find_RZ_general(el, nd, x_new[0], x_new[1], phi_search,
+                            find_rz::find_RZ_general(el, nd, x_new[0], x_new[1], phi_search,
                                              x_dump[0], x_dump[1], i_elm_new,
                                              s_new, t_new, ifail, checked);
                     if (ifail != 0) i_elm_new = 0;
@@ -212,7 +232,7 @@ namespace find_rz_nearby
                     return;
                 }
 
-                try_interp(el, nd, i_elm_new, st_new, p, x_step,
+                try_interp(geo, i_elm_new, st_new, p, x_step,
                            R_s, R_t, Z_s, Z_t, inv_st_jac_det);
 
                 if constexpr (Debug) {
@@ -225,7 +245,7 @@ namespace find_rz_nearby
             } else {
                 st_new[0] += st_step[0];
                 st_new[1] += st_step[1];
-                try_interp(el, nd, i_elm_new, st_new, p, x_step,
+                try_interp(geo, i_elm_new, st_new, p, x_step,
                            R_s, R_t, Z_s, Z_t, inv_st_jac_det);
             }
 
@@ -253,6 +273,22 @@ namespace find_rz_nearby
             else            not_found = 1;
             return;
         }
+    } // find_RZ_nearby_geo
+
+    template<bool Debug, class ES, class NS>
+    JGX_HD inline void find_RZ_nearby(const ES& el, const NS& nd,
+                                      const double R_old, const double Z_old,
+                                      const double s_old, const double t_old,
+                                      const int i_elm_old,
+                                      const double R_new, const double Z_new,
+                                      const double p, const double phi_search,
+                                      double& s_new, double& t_new,
+                                      int& i_elm_new, int& ifail, int& not_found,
+                                      int& bad_i_from, int& bad_i_to) {
+        find_RZ_nearby_geo<Debug>(el, nd, mesh_geometry<ES, NS>{el, nd},
+                                  R_old, Z_old, s_old, t_old, i_elm_old, R_new, Z_new,
+                                  p, phi_search, s_new, t_new, i_elm_new, ifail,
+                                  not_found, bad_i_from, bad_i_to);
     } // find_RZ_nearby
 } // namespace find_rz_nearby
 

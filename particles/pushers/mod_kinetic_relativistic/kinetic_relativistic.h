@@ -15,6 +15,8 @@
 
 #include <cmath>
 #include <cstddef>
+#include <type_traits>
+#include <utility>
 
 #include "grids/grid_utils/mod_find_rz_nearby/find_rz_nearby.h"
 #include "models/constants/constants.h"
@@ -33,6 +35,15 @@ namespace kinetic_relativistic {
  * same two things, and this name is what the runaway code already calls it.
  */
 using push_diagnostics = find_rz_nearby::diagnostics;
+
+/* A field set may carry its own geometry source for the Newton iteration, a
+ * member geometry() returning one (see find_rz_nearby::mesh_geometry); the
+ * device launcher's sets do. Without one the search reads the mesh. */
+template<class FS, class = void>
+struct has_geometry : std::false_type {};
+template<class FS>
+struct has_geometry<FS, std::void_t<decltype(std::declval<const FS&>().geometry())>>
+    : std::true_type {};
 
 /**
  * mod_kinetic_relativistic::volume_preserving_first_half_step_jorek.
@@ -128,11 +139,20 @@ JGX_HD inline void find_particle_st(PS& part, const std::size_t ip, const FS& fi
     /* The Fortran omits the optional phi, so the local interpolation runs at
      * p = 0. That is a reduced-MHD assumption: find_RZ_nearby stops on a
      * stellarator model when phi is absent. */
-    find_rz_nearby::find_RZ_nearby<Debug>(fields.element_list, fields.node_list,
-                                          R_old, Z_old, s_old, t_old, i_elm_old,
-                                          R_new, Z_new, 0.0, phi_search,
-                                          s_new, t_new, i_elm_new, ifail,
-                                          not_found, bad_i_from, bad_i_to);
+    if constexpr (has_geometry<FS>::value) {
+        find_rz_nearby::find_RZ_nearby_geo<Debug>(fields.element_list, fields.node_list,
+                                                  fields.geometry(),
+                                                  R_old, Z_old, s_old, t_old, i_elm_old,
+                                                  R_new, Z_new, 0.0, phi_search,
+                                                  s_new, t_new, i_elm_new, ifail,
+                                                  not_found, bad_i_from, bad_i_to);
+    } else {
+        find_rz_nearby::find_RZ_nearby<Debug>(fields.element_list, fields.node_list,
+                                              R_old, Z_old, s_old, t_old, i_elm_old,
+                                              R_new, Z_new, 0.0, phi_search,
+                                              s_new, t_new, i_elm_new, ifail,
+                                              not_found, bad_i_from, bad_i_to);
+    }
 
     part.st(ip, 0) = s_new;
     part.st(ip, 1) = t_new;
