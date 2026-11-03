@@ -15,7 +15,7 @@
  *   3. proj_stage_kernel                      -- thread per particle: the three
  *      velocity moments, staged;
  *   4. proj_accumulate_kernel                 -- block per element, thread per
- *      feedback cell: the outer product summed over the element's run;
+ *      (n, m) and harmonic: the outer product summed over the element's run;
  *   5. push_kernel                            -- thread per particle, in place.
  *
  *
@@ -59,9 +59,6 @@ constexpr int kNVtx = JGX_N_VERTEX_MAX;
 constexpr int kNTor = JGX_N_TOR;
 constexpr int kNVar = 3;                     /* P_par, P_perp, j_Phi */
 
-/* One element's share of the feedback array. */
-constexpr int kCells = kNDeg * kNVtx * kNTor * kNVar;
-
 constexpr unsigned kBlock = 256;             /* the per-particle kernels */
 
 /* The pusher takes all 254 registers sm_90 allows -- two inlined find_RZ_nearby
@@ -72,16 +69,10 @@ constexpr unsigned kBlock = 256;             /* the per-particle kernels */
  * short of warps; it is a long dependent chain and a divergent neighbour walk.
  * Do not re-propose a register cap without a measurement that says otherwise. */
 
-/* The accumulate block owns one element and one cell per thread, rounded up to
- * a whole warp. At n_tor = 1 that is 64 threads for 48 cells; at n_tor = 7 it is
- * 384 for 336. */
-constexpr unsigned kAccumBlock = ((kCells + 63) / 64) * 64;
-static_assert(kAccumBlock >= static_cast<unsigned>(kCells), "one cell per thread");
-
 /* Particles whose factor vectors are held in shared memory at once. The runs are
- * n_particles/n_elements long, a few tens per rank at production sizes, so one
- * tile usually covers a whole run. */
-constexpr int kProjTile = 64;
+ * n_particles/n_elements long, about a hundred per rank at production sizes, so
+ * one tile usually covers a whole run. */
+constexpr int kProjTile = 128;
 
 /* Row widths padded to an odd number of doubles. In the cooperative store one
  * lane owns a tile particle and writes its whole row, so for a fixed column the
@@ -93,6 +84,33 @@ constexpr int kProjTile = 64;
 constexpr int kShBF = (kNDeg * kNVtx) | 1;
 constexpr int kShHZ = (kNTor) | 1;
 constexpr int kShVW = (kNVar) | 1;
+
+/* The accumulate as an outer product. Per element the cells are
+ *
+ *   F[nm, it, var] = SUM_p bf_p[nm] * hz_p[it] * vw_p[var],
+ *
+ * a (16 x run) by (run x n_tor*3) product. A thread owns one nm and kKT toroidal
+ * harmonics with all three moments: per particle it loads bf once, kKT hz and
+ * three vw for 3*kKT products, where one thread per cell would load three per
+ * product. Every cell sums its particles in the same order with the same
+ * association, (bf*hz)*vw, then one Kahan step per tile.
+ *
+ * The 16 nm of one chunk are 16 consecutive lanes, n fastest, and the device
+ * feedback buffer is element-contiguous (rhs_view_acc), so the final += of a
+ * half warp is 16 consecutive doubles. Threads past kUnits only help fill the
+ * tile; the block is at least kAccGMin wide so that the fill keeps one lane per
+ * particle.
+ */
+constexpr int      kNM        = kNDeg * kNVtx;
+constexpr int      kKT        = 1;
+constexpr int      kChunks    = (kNTor + kKT - 1) / kKT;
+constexpr int      kUnits     = kNM * kChunks;
+constexpr unsigned kAccGMin   = 128;
+constexpr unsigned kAccGBlock = ((kUnits + 31) / 32) * 32 > kAccGMin
+                              ? ((kUnits + 31) / 32) * 32 : kAccGMin;
+
+/* (n, m, i_tor, var) fastest-first inside one element, elements outermost. */
+using rhs_view_acc = jgx::view<double, 5, jgx::layout_perm<0, 1, 3, 4, 2>>;
 
 /* The counting sort, the warp primitives and the two riders are
  * jgx/common/device_sort.h; brought into this namespace so the launches below
@@ -128,15 +146,16 @@ __global__ void proj_stage_kernel(part_set part, fields_set fields,
   stg_jPhi [ip] = pr.m_jPhi  * pr.weight;
 }
 
-/* Projection, phase two: one block per element, one thread per feedback cell.
+/* Projection, phase two: one block per element, one thread per (nm, chunk of
+ * kKT harmonics).
  *
  * The projection factorises per particle,
  *
  *   F[n,m,it,var] = size(ie,m,n) * SUM_p HH(s_p,t_p)[n,m] * HZ(phi_p)[it] * v_var(p)
  *
  * so each particle's three small factor vectors are worked out once, into shared
- * memory, and every cell-thread then sums cheap products out of shared memory.
- * The basis functions and the toroidal harmonics are evaluated once per particle
+ * memory, and every thread then sums cheap products out of shared memory. The
+ * basis functions and the toroidal harmonics are evaluated once per particle
  * rather than once per particle per cell, and no cell is written by more than one
  * thread.
  *
@@ -150,7 +169,7 @@ __global__ void proj_accumulate_kernel(part_set part, fields_set fields,
                                        const double* __restrict__ stg_Ppar,
                                        const double* __restrict__ stg_Pperp,
                                        const double* __restrict__ stg_jPhi,
-                                       jorek::re_rhs_view_device rhs,
+                                       rhs_view_acc rhs,
                                        jorek::re_projection_indices idx) {
   const std::size_t ie = blockIdx.x;
 
@@ -161,18 +180,20 @@ __global__ void proj_accumulate_kernel(part_set part, fields_set fields,
   const int start = run_start[ie];
   const int cnt   = run_len[ie];
 
-  const int c = static_cast<int>(threadIdx.x);
-  const bool mine = (c < kCells);
+  /* unit u = l + kNM*chunk, l = n + kNDeg*m */
+  const int  u    = static_cast<int>(threadIdx.x);
+  const bool mine = (u < kUnits);
+  const int  l    = u % kNM;
+  const int  n    = l % kNDeg;
+  const int  m    = l / kNDeg;
+  const int  nm   = n * kNVtx + m;
+  const int  it0  = (u / kNM) * kKT;
 
-  /* c = var + kNVar*(it + kNTor*(m + kNVtx*n)) */
-  int d = c;
-  const int var = d % kNVar; d /= kNVar;
-  const int it  = d % kNTor; d /= kNTor;
-  const int m   = d % kNVtx; d /= kNVtx;
-  const int n   = d;
-  const int nm  = n * kNVtx + m;
-
-  double acc = 0.0, cmp = 0.0;
+  double acc[kKT][kNVar], cmp[kKT][kNVar];
+#pragma unroll
+  for (int k = 0; k < kKT; ++k)
+#pragma unroll
+    for (int v = 0; v < kNVar; ++v) { acc[k][v] = 0.0; cmp[k][v] = 0.0; }
 
   for (int base = 0; base < cnt; base += kProjTile) {
     const int tile = min(kProjTile, cnt - base);
@@ -198,29 +219,51 @@ __global__ void proj_accumulate_kernel(part_set part, fields_set fields,
     }
     __syncthreads();
 
-    /* (b) each cell-thread sums this tile into its own accumulator. */
+    /* (b) the tile's outer product into this thread's 3*kKT cells. */
     if (mine) {
-      double s = 0.0;
-      for (int q = 0; q < tile; ++q)
-        s += sh_bf[q][nm] * sh_hz[q][it] * sh_vw[q][var];
-      const double y  = s - cmp;
-      const double tt = acc + y;
-      cmp = (tt - acc) - y;
-      acc = tt;
+      double s[kKT][kNVar];
+#pragma unroll
+      for (int k = 0; k < kKT; ++k)
+#pragma unroll
+        for (int v = 0; v < kNVar; ++v) s[k][v] = 0.0;
+      for (int q = 0; q < tile; ++q) {
+        const double b  = sh_bf[q][nm];
+        const double v0 = sh_vw[q][0];
+        const double v1 = sh_vw[q][1];
+        const double v2 = sh_vw[q][2];
+#pragma unroll
+        for (int k = 0; k < kKT; ++k) {
+          if (it0 + k < kNTor) {
+            const double t = b * sh_hz[q][it0 + k];
+            s[k][0] += t * v0;
+            s[k][1] += t * v1;
+            s[k][2] += t * v2;
+          }
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < kKT; ++k)
+#pragma unroll
+        for (int v = 0; v < kNVar; ++v) {
+          const double y  = s[k][v] - cmp[k][v];
+          const double tt = acc[k][v] + y;
+          cmp[k][v] = (tt - acc[k][v]) - y;
+          acc[k][v] = tt;
+        }
     }
     __syncthreads();  /* the tile's rows are read; the next tile may overwrite */
   }
 
   if (!mine) return;
-
-  /* Selected rather than indexed out of a local array: `var` is a runtime value,
-   * so an array would be spilled to local memory for three reads. */
-  const std::size_t pv = (var == 0) ? idx.P_par
-                       : (var == 1) ? idx.P_perp
-                                    : idx.j_Phi;
-  rhs(n, m, ie, it, pv) +=
-      acc * fields.element_list.size(ie, static_cast<std::size_t>(m),
-                                     static_cast<std::size_t>(n));
+  const double sz = fields.element_list.size(ie, static_cast<std::size_t>(m),
+                                             static_cast<std::size_t>(n));
+#pragma unroll
+  for (int k = 0; k < kKT; ++k) {
+    if (it0 + k >= kNTor) continue;
+    rhs(n, m, ie, it0 + k, idx.P_par)  += acc[k][0] * sz;
+    rhs(n, m, ie, it0 + k, idx.P_perp) += acc[k][1] * sz;
+    rhs(n, m, ie, it0 + k, idx.j_Phi)  += acc[k][2] * sz;
+  }
 }
 
 /* The pusher, thread per particle, in place.
@@ -302,13 +345,13 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
   /*
    * Zeroed rather than uploaded: the Fortran array is accumulated into across
    * groups, so what comes back is this call's contribution and the host adds it.
-   * That is also what frees the layout -- see re_rhs_view_device.
+   * That is also what frees the layout: rhs_view_acc, element-contiguous.
    */
   std::size_t rhs_size = 1;
   for (int d = 0; d < 5; ++d) rhs_size *= rhs_ext[d];
 
   const device_buffer rhs_buf(rhs_size * sizeof(double));
-  const jorek::re_rhs_view_device rhs(rhs_buf.as<double>(), rhs_ext);
+  const rhs_view_acc rhs(rhs_buf.as<double>(), rhs_ext);
   const jorek::re_projection_indices proj = { idx[0], idx[1], idx[2] };
 
   const device_buffer diag_buf(sizeof(diagnostics));
@@ -365,7 +408,7 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
                                           stg_Ppar.as<double>(),
                                           stg_Pperp.as<double>(),
                                           stg_jPhi.as<double>());
-    proj_accumulate_kernel<<<grid_e, kAccumBlock>>>(
+    proj_accumulate_kernel<<<grid_e, kAccGBlock>>>(
         curr, fields, offsets.as<int>(), run_len.as<int>(),
         stg_Ppar.as<double>(), stg_Pperp.as<double>(), stg_jPhi.as<double>(),
         rhs, proj);
@@ -390,7 +433,7 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
    * per group-step, against a kernel that ran nstep times over every particle. */
   double* rhs_dev = new double[rhs_size];
   jgx_c_pull(rhs_dev, rhs_buf.get(), rhs_buf.bytes());
-  const jorek::re_rhs_view_device src(rhs_dev, rhs_ext);
+  const rhs_view_acc              src(rhs_dev, rhs_ext);
   const jorek::re_rhs_view        dst(rhs_data, rhs_ext);
   for (std::size_t v = 0; v < rhs_ext[4]; ++v)
     for (std::size_t it = 0; it < rhs_ext[3]; ++it)
