@@ -336,6 +336,57 @@ namespace basisfunctions{
 #endif
 
     } // basisfunctions_2D_1_T
+
+#if JGX_N_ORDER == 3
+    /** The cubic factors of one coordinate x: values and derivatives of the two
+     *  1-D groups, [group][entry]. */
+    struct cubic_factors {
+        double v[2][2], d[2][2];
+        JGX_HD explicit cubic_factors(const double x) {
+            const double xm = x - 1.0, xm2 = xm*xm, x2 = x*x;
+            v[0][0] =  xm2*(1.0 + 2.0*x);   d[0][0] =  6.0*x*xm;
+            v[0][1] =  3.0*xm2*x;           d[0][1] =  3.0*xm*(3.0*x - 1.0);
+            v[1][0] = -x2*(2.0*x - 3.0);    d[1][0] = -6.0*x*xm;
+            v[1][1] = -3.0*xm*x2;           d[1][1] = -3.0*x*(3.0*x - 2.0);
+        }
+    };
+#endif
+
+    /**
+     * basisfunctions_2D_1_T entry by entry: B(kv, kf, h, hs, ht) gives H(kf,kv),
+     * H_s(kf,kv) and H_t(kf,kv). The cubic basis is a tensor product, each entry
+     * one s-factor times one t-factor: vertices 0..3 take s-group {0,1,1,0} and
+     * t-group {0,0,1,1}, degree kf entry kf&1 of the s-group and kf>>1 of the
+     * t-group. 16 numbers are held instead of 48; the products associate
+     * differently from basisfunctions_2D_1_T, so the values agree to rounding.
+     * The quintic basis keeps basisfunctions_2D_1_T's arrays.
+     */
+    struct basisfunctions_2D_1_factored {
+#if JGX_N_ORDER == 3
+        cubic_factors fs_, ft_;
+        JGX_HD basisfunctions_2D_1_factored(const double s, const double t) : fs_(s), ft_(t) {}
+        JGX_HD void operator()(const int kv, const int kf, double& h, double& hs, double& ht) const {
+            const int    gs = (kv == 1 || kv == 2), gt = (kv >= 2);
+            const double fs = fs_.v[gs][kf & 1], ft = ft_.v[gt][kf >> 1];
+            h  = fs * ft;
+            hs = fs_.d[gs][kf & 1] * ft;
+            ht = fs * ft_.d[gt][kf >> 1];
+        }
+#else
+        double H_[JGX_N_DEGREES * JGX_N_VERTEX_MAX];
+        double H_s_[JGX_N_DEGREES * JGX_N_VERTEX_MAX], H_t_[JGX_N_DEGREES * JGX_N_VERTEX_MAX];
+        JGX_HD basisfunctions_2D_1_factored(const double s, const double t) {
+            const std::size_t he[2] = { JGX_N_DEGREES, JGX_N_VERTEX_MAX };
+            const jgx::view<double, 2> H(H_, he), H_s(H_s_, he), H_t(H_t_, he);
+            basisfunctions_2D_1_T(s, t, H, H_s, H_t);
+        }
+        /* (kf, kv) of the layout_left views above */
+        JGX_HD void operator()(const int kv, const int kf, double& h, double& hs, double& ht) const {
+            const int i = kf + JGX_N_DEGREES * kv;
+            h = H_[i];  hs = H_s_[i];  ht = H_t_[i];
+        }
+#endif
+    };
 }
 
 #endif /*BASISFUNCTIONS_H*/

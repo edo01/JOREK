@@ -108,15 +108,12 @@ namespace interp
         constexpr std::size_t n_tor        = JGX_N_TOR;
         constexpr int         n_period     = JGX_N_PERIOD;
 
-        // Preparing the views for basisfunctions_2D_1_T and sincosperiod_moivre_explicit
-        const std::size_t he[2] = { n_degrees, n_vertex_max };
+        // Preparing the views for sincosperiod_moivre_explicit
         const std::size_t ze[1] = { n_tor };
-        Real H_[n_degrees*n_vertex_max], H_s_[n_degrees*n_vertex_max], H_t_[n_degrees*n_vertex_max];
         Real HZ_[n_tor], dHZ_[n_tor];
-        const jgx::view<Real, 2> H(H_, he), H_s(H_s_, he), H_t(H_t_, he);
         const jgx::view<Real, 1> HZ(HZ_, ze), dHZ(dHZ_, ze);
 
-        basisfunctions::basisfunctions_2D_1_T(s, t, H, H_s, H_t);
+        const basisfunctions::basisfunctions_2D_1_factored H(s, t);
 
         for (int i = 0; i < n_v; ++i) {
             P(i) = 0.0; P_s(i) = 0.0; P_t(i) = 0.0; P_phi(i) = 0.0;
@@ -133,9 +130,8 @@ namespace interp
 
             for (std::size_t kf = 0; kf < n_degrees; ++kf) {
                 const Real sz = el.size(ie, kv, kf);
-                const Real h  = H  (kf, kv);
-                const Real hs = H_s(kf, kv);
-                const Real ht = H_t(kf, kv);
+                double h, hs, ht;
+                H(static_cast<int>(kv), static_cast<int>(kf), h, hs, ht);
 
                 const Real xR = nd.x(iv, 0, kf, 0) * sz;
                 const Real xZ = nd.x(iv, 0, kf, 1) * sz;
@@ -194,18 +190,15 @@ namespace interp
         constexpr int         n_period       = JGX_N_PERIOD;
         constexpr int         n_coord_period = JGX_N_COORD_PERIOD;
 
-        // Preparing the views for basisfunctions_2D_1_T and the two moivre series
-        const std::size_t he[2] = { n_degrees, n_vertex_max };
+        // Preparing the views for the two moivre series
         const std::size_t ze[1] = { n_tor };
         const std::size_t ce[1] = { n_coord_tor };
-        Real H_[n_degrees*n_vertex_max], H_s_[n_degrees*n_vertex_max], H_t_[n_degrees*n_vertex_max];
         Real HZ_[n_tor], dHZ_[n_tor];
         Real HZ_coord_[n_coord_tor], dHZ_coord_[n_coord_tor];
-        const jgx::view<Real, 2> H(H_, he), H_s(H_s_, he), H_t(H_t_, he);
         const jgx::view<Real, 1> HZ(HZ_, ze), dHZ(dHZ_, ze);
         const jgx::view<Real, 1> HZ_coord(HZ_coord_, ce), dHZ_coord(dHZ_coord_, ce);
 
-        basisfunctions::basisfunctions_2D_1_T(s, t, H, H_s, H_t);
+        const basisfunctions::basisfunctions_2D_1_factored H(s, t);
 
         for (int i = 0; i < n_v; ++i) {
             P(i) = 0.0; P_s(i) = 0.0; P_t(i) = 0.0; P_phi(i) = 0.0;
@@ -224,9 +217,8 @@ namespace interp
 
             for (std::size_t kf = 0; kf < n_degrees; ++kf) {
                 const Real sz = el.size(ie, kv, kf);
-                const Real h  = H  (kf, kv);
-                const Real hs = H_s(kf, kv);
-                const Real ht = H_t(kf, kv);
+                double h, hs, ht;
+                H(static_cast<int>(kv), static_cast<int>(kf), h, hs, ht);
 
                 Real xR = 0.0, xR_phi = 0.0, xZ = 0.0, xZ_phi = 0.0;
                 for (std::size_t kc = 0; kc < n_coord_tor; ++kc) {
@@ -293,11 +285,7 @@ namespace interp
         constexpr std::size_t n_coord_tor    = JGX_N_COORD_TOR;
         constexpr int         n_coord_period = JGX_N_COORD_PERIOD;
 
-        const std::size_t he[2] = { n_degrees, n_vertex_max };
-        Real H_[n_degrees*n_vertex_max], H_s_[n_degrees*n_vertex_max], H_t_[n_degrees*n_vertex_max];
-        const jgx::view<Real, 2> H(H_, he), H_s(H_s_, he), H_t(H_t_, he);
-
-        basisfunctions::basisfunctions_2D_1_T(s, t, H, H_s, H_t);
+        const basisfunctions::basisfunctions_2D_1_factored H(s, t);
 
         // The coordinate series, built inline as the Fortran does (see @warning)
         Real HZ_coord[n_coord_tor], HZ_coord_p[n_coord_tor];
@@ -321,9 +309,8 @@ namespace interp
 
             for (std::size_t kf = 0; kf < n_degrees; ++kf) {
                 const Real sz = el.size(ie, kv, kf);
-                const Real h  = H  (kf, kv);
-                const Real hs = H_s(kf, kv);
-                const Real ht = H_t(kf, kv);
+                double h, hs, ht;
+                H(static_cast<int>(kv), static_cast<int>(kf), h, hs, ht);
 
                 Real xR = 0.0, xR_phi = 0.0, xZ = 0.0, xZ_phi = 0.0;
                 for (std::size_t kc = 0; kc < n_coord_tor; ++kc) {
