@@ -22,6 +22,11 @@ namespace find_rz_nearby
         int    bad_i_to   = 0;
     };
 
+    /* ifail of a find_RZ_nearby_geo<Debug, true> that stopped where the global
+     * fallback would have run: nothing else is written, and the caller reruns the
+     * search with Defer = false. */
+    constexpr int kIfailDeferred = 1000;
+
     /**
      * Merge one search's diagnostics into a running set: first occurrence wins,
      * each of the two independently.
@@ -130,8 +135,12 @@ namespace find_rz_nearby
      * find_RZ_nearby_geo is the same search with the Newton iteration's geometry
      * read through `geo` (see mesh_geometry); the neighbour walk and the global
      * fallback still read el and nd. find_RZ_nearby passes the mesh's own.
+     *
+     * @tparam Defer  return ifail = kIfailDeferred instead of calling find_RZ_general,
+     *                so a kernel can leave the mesh scan to a later pass and keep it
+     *                out of its own registers.
      */
-    template<bool Debug, class ES, class NS, class Geo>
+    template<bool Debug, bool Defer = false, class ES, class NS, class Geo>
     JGX_HD inline void find_RZ_nearby_geo(const ES& el, const NS& nd, const Geo& geo,
                                       const double R_old, const double Z_old,
                                       const double s_old, const double t_old,
@@ -153,6 +162,7 @@ namespace find_rz_nearby
 
         // Check if element is valid
         if (i_elm_old < 1 || i_elm_old > static_cast<int>(el.n_records)) {
+            if constexpr (Defer) { ifail = kIfailDeferred; return; }
             find_rz::find_RZ_general(el, nd, R_new, Z_new, phi_search,
                                      x_dump[0], x_dump[1], i_elm_new,
                                      s_new, t_new, ifail, checked);
@@ -210,7 +220,8 @@ namespace find_rz_nearby
                 if (bad != 0 && bad_i_to == 0) { bad_i_from = i_elm_tmp; bad_i_to = bad; }
 
                 if (i_elm_new < 0) {
-                            find_rz::find_RZ_general(el, nd, x_new[0], x_new[1], phi_search,
+                    if constexpr (Defer) { ifail = kIfailDeferred; return; }
+                    find_rz::find_RZ_general(el, nd, x_new[0], x_new[1], phi_search,
                                              x_dump[0], x_dump[1], i_elm_new,
                                              s_new, t_new, ifail, checked);
                     if (ifail != 0) i_elm_new = 0;
@@ -258,6 +269,7 @@ namespace find_rz_nearby
         }
 
         if (std::isnan(err2)) {
+            if constexpr (Defer) { ifail = kIfailDeferred; return; }
             find_rz::find_RZ_general(el, nd, x_new[0], x_new[1], phi_search,
                                      x_dump[0], x_dump[1], i_elm_new,
                                      s_new, t_new, ifail, checked);
@@ -266,6 +278,7 @@ namespace find_rz_nearby
         }
 
         if (!converged) {   // the loop ran out rather than exiting early
+            if constexpr (Defer) { ifail = kIfailDeferred; return; }
             find_rz::find_RZ_general(el, nd, x_new[0], x_new[1], phi_search,
                                      x_dump[0], x_dump[1], i_elm_new,
                                      s_new, t_new, ifail, checked);

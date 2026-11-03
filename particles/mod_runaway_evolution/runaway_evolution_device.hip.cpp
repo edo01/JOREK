@@ -40,6 +40,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <utility>
 
 /* Same switch as the host shim: find_RZ_nearby takes the DEBUG build as a
@@ -66,14 +67,14 @@ constexpr unsigned kBlock = 256;             /* the per-particle kernels */
 /* Launch bounds of the per-particle kernels: the stage, the push's field kernels
  * (s2a, s2b) and its two searches (s1, s3). The second argument is the minimum
  * number of resident blocks per SM on NVIDIA and of waves per SIMD on AMD; it
- * caps the registers, 2 blocks of 256 threads = 128 registers on an H100. The
- * best cap depends on the kernel, n_tor and the vendor (perfdb), and none of
- * them changes the results. */
+ * caps the registers, 4 blocks of 256 threads = 64 registers on an H100. The
+ * best cap depends on the kernel, n_tor and the vendor (perfdb; 4 measured at
+ * n_tor = 15 on H100), and none of them changes the results. */
 #ifndef JGX_LB_STAGE
-#define JGX_LB_STAGE 2
+#define JGX_LB_STAGE 4
 #endif
 #ifndef JGX_LB_PUSH
-#define JGX_LB_PUSH 2
+#define JGX_LB_PUSH 4
 #endif
 #ifndef JGX_LB_NEWTON
 #define JGX_LB_NEWTON JGX_LB_PUSH
@@ -145,32 +146,53 @@ using rhs_view_acc = jgx::view<double, 5, jgx::layout_perm<0, 1, 3, 4, 2>>;
 static_assert(JGX_N_ORDER == 3, "the folded evaluation uses the factored cubic basis");
 constexpr int kNFold = 2;   /* psi, U: variables 0 and 1, as calc_EBpsiU_reduced's i_v */
 
-/* The toroidal series of sincosperiod_moivre_explicit kept as one cos/sin pair
- * per mode and expanded on demand: hz(kt) and dhz(kt) are HZ(kt) and dHZ(kt)
- * bit for bit, from 2(n_mode+1) live numbers instead of 2 n_tor. */
-struct tor_modes {
-  static constexpr int n_mode = (kNTor - 1)/2;
-  double c[n_mode + 1], s[n_mode + 1];
-  JGX_HD explicit tor_modes(const double phi) {
-    c[0] = 1.0; s[0] = 0.0;
-    for (int i = 1; i <= n_mode; ++i) {
-      const double phase = static_cast<double>(JGX_N_PERIOD*i)*phi;
-      c[i] = cos(phase);
-      s[i] = sin(phase);
-    }
-  }
-  JGX_HD double hz(const int kt) const {
-    if (kt == 0) return 1.0;
-    const int i = (kt + 1)/2;
-    return (kt & 1) ? c[i] : s[i];
-  }
-  JGX_HD double dhz(const int kt) const {
-    if (kt == 0) return 0.0;
-    const int    i = (kt + 1)/2;
-    const double n = static_cast<double>(JGX_N_PERIOD*i);
-    return (kt & 1) ? -n*s[i] : n*c[i];
+/* The toroidal harmonics in shared memory instead of registers. cos and sin of
+ * n*phi for every mode are loop-invariant across the whole vertex walk of an
+ * evaluation, 2*kNMode doubles (28 registers at n_tor = 15). Each thread owns
+ * column threadIdx.x of a [k][kBlock] array in dynamic shared memory, so a warp
+ * reads 32 consecutive doubles, conflict-free. It is written once per evaluation
+ * and read through volatile, so the reads stay at their use instead of being
+ * hoisted back into registers. Same values in the same order as
+ * sincosperiod_moivre_explicit. */
+constexpr int kNMode  = (kNTor - 1) / 2;
+constexpr int kSmTorN = 2 * kNMode;   /* cos, sin of modes 1..kNMode; mode 0 is 1, 0 */
+
+/* One thread's column: element k at p[k*kBlock]. */
+struct sm_col {
+  double* p = nullptr;
+  JGX_HD void put(const int k, const double x) const { p[k * static_cast<int>(kBlock)] = x; }
+  JGX_HD double get(const int k) const {
+    return *static_cast<const volatile double*>(p + k * static_cast<int>(kBlock));
   }
 };
+
+/* cos and sin of every mode in a column. */
+struct tor_modes_sm {
+  sm_col col;
+  JGX_HD tor_modes_sm(const double phi, const sm_col c) : col(c) {
+    for (int i = 1; i <= kNMode; ++i) {
+      const double phase = static_cast<double>(JGX_N_PERIOD*i)*phi;
+      col.put(2*i - 2, cos(phase));
+      col.put(2*i - 1, sin(phase));
+    }
+  }
+  JGX_HD double cm(const int i) const { return col.get(2*i - 2); }
+  JGX_HD double sm(const int i) const { return col.get(2*i - 1); }
+};
+
+/* f(kt, hz(kt), dhz(kt)) for kt = 0, 1, ..., kNTor-1 in that order, each pair
+ * read once: HZ(kt) and dHZ(kt) of sincosperiod_moivre_explicit. */
+template<class F>
+JGX_HD inline void for_modes(const tor_modes_sm& tm, F f) {
+  f(0, 1.0, 0.0);
+#pragma unroll
+  for (int i = 1; i <= kNMode; ++i) {
+    const double c = tm.cm(i), s = tm.sm(i);
+    const double n = static_cast<double>(JGX_N_PERIOD*i);
+    f(2*i - 1, c, -n*s);
+    f(2*i,     s,  n*c);
+  }
+}
 
 using el_set_t = decltype(fields_set::element_list);
 using nd_set_t = decltype(fields_set::node_list);
@@ -223,17 +245,18 @@ JGX_HD inline void folded_walk(const Src& src, const double s, const double t,
   }
 }
 
-/* calc_B_reduced from folded coefficients: psi's s/t derivatives only. */
+/* calc_B_reduced from folded coefficients: psi's s/t derivatives only. col is
+ * the thread's shared column for the harmonics. */
 template<class Src, class OutView>
 JGX_HD inline void folded_B(const Src& src, const double s, const double t, const double phi,
-                            OutView B) {
+                            OutView B, const sm_col col) {
   double R, R_s, R_t, Z, Z_s, Z_t, ps = 0.0, pt = 0.0;
-  const tor_modes tm(phi);
+  const tor_modes_sm tm(phi, col);
   folded_walk(src, s, t, R, R_s, R_t, Z, Z_s, Z_t,
        [&](auto vh, int kf, double sz, double, double hs, double ht) {
          const double* c = src.c(vh, 0, kf);
          double v = 0.0;
-         for (int kt = 0; kt < kNTor; ++kt) v += c[kt] * tm.hz(kt);
+         for_modes(tm, [&](const int kt, const double z, double) { v += c[kt] * z; });
          v *= sz;
          ps += v * hs;  pt += v * ht;
        });
@@ -250,33 +273,30 @@ JGX_HD inline void folded_B(const Src& src, const double s, const double t, cons
 template<class Src, class Interp, class OutView>
 JGX_HD inline void folded_EB(const Src& src, const Interp& interp,
                              const double s, const double t, const double phi,
-                             OutView E, OutView B, double& psi, double& U) {
+                             OutView E, OutView B, double& psi, double& U, const sm_col col) {
   const double t_jorek = jorek::phys().t_jorek;
   const bool   want_pt = t_jorek > 0.0 && !interp.flag_zero_dpsidt;
   double R, R_s, R_t, Z, Z_s, Z_t;
   double p0 = 0.0, p0s = 0.0, p0t = 0.0, pd0 = 0.0;
   double p1 = 0.0, p1s = 0.0, p1t = 0.0, p1p = 0.0;
-  const tor_modes tm(phi);
+  /* psi's time sum shares the harmonic pass; each sum keeps its own order */
+  const tor_modes_sm tm(phi, col);
   folded_walk(src, s, t, R, R_s, R_t, Z, Z_s, Z_t,
        [&](auto vh, int kf, double sz, double h, double hs, double ht) {
          const double* c0 = src.c(vh, 0, kf);
          const double* c1 = src.c(vh, 1, kf);
-         double v0 = 0.0, v1 = 0.0, vp1 = 0.0;
-         for (int kt = 0; kt < kNTor; ++kt) {
-           const double z = tm.hz(kt), dz = tm.dhz(kt);
+         const double* d0 = want_pt ? src.d(vh, kf) : nullptr;
+         double v0 = 0.0, v1 = 0.0, vp1 = 0.0, w0 = 0.0;
+         for_modes(tm, [&](const int kt, const double z, const double dz) {
            v0  += c0[kt] * z;
            v1  += c1[kt] * z;
            vp1 += c1[kt] * dz;
-         }
+           if (want_pt) w0 += d0[kt] * z;
+         });
          v0 *= sz; v1 *= sz; vp1 *= sz;
          p0 += v0 * h;  p0s += v0 * hs;  p0t += v0 * ht;
          p1 += v1 * h;  p1s += v1 * hs;  p1t += v1 * ht;  p1p += vp1 * h;
-         if (want_pt) {
-           const double* d0 = src.d(vh, kf);
-           double w0 = 0.0;
-           for (int kt = 0; kt < kNTor; ++kt) w0 += d0[kt] * tm.hz(kt);
-           pd0 += (w0 * sz) * h;
-         }
+         if (want_pt) pd0 += (w0 * sz) * h;
        });
   double psi_time = 0.0;
   if (want_pt) {
@@ -294,8 +314,8 @@ JGX_HD inline void folded_EB(const Src& src, const Interp& interp,
                       p1p, psi_time, E, B);
 }
 
-/* The field set the device kernels see: the mesh, plus the coefficients folded
- * at this set's time. */
+/* The mesh, plus the coefficients folded at this set's time and the geometry
+ * rows; the kernels evaluate through fields_stg / fields_s2a / fields_newton. */
 struct fields_folded {
   el_set_t                     element_list;
   nd_set_t                     node_list;
@@ -307,18 +327,6 @@ struct fields_folded {
 
   JGX_HD coef_global at(const std::size_t ie) const {
     return coef_global{element_list, node_list, C, D, ie};
-  }
-  template<class OutView>
-  JGX_HD void calc_B_reduced(const double /*time: the fold's*/, const std::size_t ie,
-                             const double s, const double t, const double phi,
-                             OutView B) const {
-    folded_B(at(ie), s, t, phi, B);
-  }
-  template<class OutView>
-  JGX_HD void calc_EBpsiU_reduced(const double /*time: the fold's*/, const std::size_t ie,
-                                  const double s, const double t, const double phi,
-                                  OutView E, OutView B, double& psi, double& U) const {
-    folded_EB(at(ie), interp, s, t, phi, E, B, psi, U);
   }
 };
 
@@ -556,14 +564,15 @@ struct fields_stg {
   fields_folded   f;
   const psi_slot* sl;
   int             j;
+  sm_col          col;   /* this thread's shared column */
   template<class OutView>
   JGX_HD void calc_B_reduced(const double, const std::size_t ie,
                              const double s, const double t, const double phi,
                              OutView B) const {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    eval_slot(sl, j, f, ie, [&](const coef_ptr& src) { folded_B(src, s, t, phi, B); });
+    eval_slot(sl, j, f, ie, [&](const coef_ptr& src) { folded_B(src, s, t, phi, B, col); });
 #else
-    folded_B(f.at(ie), s, t, phi, B);   /* device kernels only; keeps the host pass compiling */
+    folded_B(f.at(ie), s, t, phi, B, col);   /* device kernels only; keeps the host pass compiling */
 #endif
   }
 };
@@ -573,16 +582,17 @@ struct fields_s2a {
   fields_folded   f;
   const fld_slot* sl;
   int             j;
+  sm_col          col;   /* this thread's shared column */
   template<class OutView>
   JGX_HD void calc_EBpsiU_reduced(const double, const std::size_t ie,
                                   const double s, const double t, const double phi,
                                   OutView E, OutView B, double& psi, double& U) const {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     eval_slot(sl, j, f, ie, [&](const coef_ptr& src) {
-      folded_EB(src, f.interp, s, t, phi, E, B, psi, U);
+      folded_EB(src, f.interp, s, t, phi, E, B, psi, U, col);
     });
 #else
-    folded_EB(f.at(ie), f.interp, s, t, phi, E, B, psi, U);
+    folded_EB(f.at(ie), f.interp, s, t, phi, E, B, psi, U, col);
 #endif
   }
 };
@@ -624,11 +634,33 @@ __device__ inline fields_newton newton_set(const part_set& part, const int* perm
   return fields_newton{f.element_list, f.node_list, f.G, elm_of(part, perm, it)};
 }
 
+/* The global fallback out of the push's searches. find_RZ_general scans the whole
+ * mesh with a Newton solve per element and runs for ~1e-4 of the particles per
+ * step, but inlined it sets the peak register count of s1 and s3 and takes most
+ * of their spills. So the searches in s1/s3 stop where it would run, leave the
+ * particle untouched and queue it; a kernel after each reruns those searches in
+ * full, fallback included, from the same state: the result the inline search
+ * gives. */
+/* cnt[0] queued particles, list[i] their indices; rz (3 x n, component-major) the
+ * (R, Z, phi) s1 searched for */
+struct defer_queue {
+  int*    cnt  = nullptr;
+  int*    list = nullptr;
+  double* rz   = nullptr;
+  std::size_t n = 0;
+  __device__ void push(const std::size_t ip, const double* rzphi) const {
+    const int k = atomicAdd(cnt, 1);
+    list[k] = static_cast<int>(ip);
+    if (rzphi) for (int c = 0; c < 3; ++c) rz[c*n + static_cast<std::size_t>(k)] = rzphi[c];
+  }
+};
+
 /* s2a's prologue, every thread of the block before any early return: the full
  * slots of the elements its block's runs start in. */
 __device__ inline fields_s2a stage_s2a_block(const part_set& part, const int* perm,
                                              const fields_folded& f,
-                                             fld_slot* sl, int* ids, int* wcnt) {
+                                             fld_slot* sl, int* ids, int* wcnt,
+                                             const sm_col col) {
   const std::size_t it = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   int ns;
   const int j = block_runs(elm_of(part, perm, it),
@@ -638,7 +670,7 @@ __device__ inline fields_s2a stage_s2a_block(const part_set& part, const int* pe
   const bool want_d = jorek::phys().t_jorek > 0.0 && !f.interp.flag_zero_dpsidt;
   stage_fld(sl, ids, ns, f, want_d, static_cast<int>(threadIdx.x), static_cast<int>(blockDim.x));
   __syncthreads();
-  return fields_s2a{f, sl, j};
+  return fields_s2a{f, sl, j, col};
 }
 
 /* perm[slot[j]] = j: the particles in the resort's order. */
@@ -683,7 +715,8 @@ __global__ JGX_BOUNDS_STAGE void proj_stage_kernel(part_set part, fields_folded 
                            sh_ids, sh_w, kStgMaxE, ns);
   stage_psi(sh_sl, sh_ids, ns, fields, static_cast<int>(threadIdx.x), static_cast<int>(blockDim.x));
   __syncthreads();
-  const fields_stg fs{fields, sh_sl, j};
+  extern __shared__ double jgx_smreg[];
+  const fields_stg fs{fields, sh_sl, j, sm_col{jgx_smreg + threadIdx.x}};
   if (ip >= part.n_records) return;
 
   const jorek::re_projection pr = jorek::re_project(part, ip, fs, mass, time);
@@ -839,7 +872,8 @@ JGX_HD inline void vpp_stage1(PS& part, const std::size_t ip, const FS& fields,
                               const double mass, const double timestep,
                               const double phi_search,
                               int& ifail, diagnostics& diag,
-                              double xyz[3], double& scaling_factor) {
+                              double xyz[3], double& scaling_factor,
+                              double rzphi_deferred[3]) {
   diag = diagnostics{};
 
   /* Set before the gate: a gated-out thread still stores its carry, and the
@@ -860,8 +894,15 @@ JGX_HD inline void vpp_stage1(PS& part, const std::size_t ip, const FS& fields,
 
   coordinate_transforms::cartesian_to_cylindrical(half_position, half_position + 3);
 
-  kinetic_relativistic::find_particle_st<kFindRZNearbyDebug>(
+  kinetic_relativistic::find_particle_st<kFindRZNearbyDebug, true>(
       part, ip, fields, half_position[3], half_position[4], phi_search, ifail, diag);
+
+  /* deferred: the rerun of the search finishes this tail; it gets the position
+   * searched for, and the carry as if found */
+  if (ifail == find_rz_nearby::kIfailDeferred) {
+    for (int k = 0; k < 3; ++k) { xyz[k] = half_position[k]; rzphi_deferred[k] = half_position[3 + k]; }
+    return;
+  }
 
   if (part.i_elm(ip) <= 0) return;
 
@@ -921,8 +962,9 @@ JGX_HD inline void vpp_stage3(PS& part, const std::size_t ip, const FS& fields,
 
   if (part.i_elm(ip) <= 0) return;
 
-  kinetic_relativistic::find_particle_st<kFindRZNearbyDebug>(
+  kinetic_relativistic::find_particle_st<kFindRZNearbyDebug, true>(
       part, ip, fields, rzphi[0], rzphi[1], phi_search, ifail, diag);
+  if (ifail == find_rz_nearby::kIfailDeferred) return;   /* rerun later */
 
   // copy new RZPHI position into particle
   for (int k = 0; k < 3; ++k) part.x(ip, k) = rzphi[k];
@@ -948,7 +990,8 @@ __device__ inline void reduce_diag(diagnostics* diag, const diagnostics& my_diag
  * Fortran -- a lost particle shows up as i_elm <= 0. */
 __global__ JGX_BOUNDS_NEWTON void push_s1_kernel(part_set part, fields_folded fields, double mass,
                                                  double timestep, double phi_search,
-                                                 double* cx, double* csf, diagnostics* diag) {
+                                                 double* cx, double* csf, diagnostics* diag,
+                                                 defer_queue dq) {
   const std::size_t ip = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   const fields_newton fs = newton_set(part, nullptr, fields);
   if (ip >= part.n_records) return;
@@ -956,12 +999,44 @@ __global__ JGX_BOUNDS_NEWTON void push_s1_kernel(part_set part, fields_folded fi
 
   int ifail = 0;
   diagnostics my_diag;
-  double xyz[3], sf;
-  vpp_stage1(part, ip, fs, mass, timestep, phi_search, ifail, my_diag, xyz, sf);
+  double xyz[3], sf, rz_def[3];
+  vpp_stage1(part, ip, fs, mass, timestep, phi_search, ifail, my_diag, xyz, sf, rz_def);
 
   for (int k = 0; k < 3; ++k) cx[k*n + ip] = xyz[k];
   csf[ip] = sf;
+  if (ifail == find_rz_nearby::kIfailDeferred) dq.push(ip, rz_def);
   reduce_diag(diag, my_diag);
+}
+
+/* One warp per queued particle (a lane each would run the scans of 32 particles in
+ * lockstep), grid-stride over the queue; the Newton geometry as s1/s3 read it. */
+__device__ inline fields_newton general_set(const part_set& part, const fields_folded& f,
+                                            const std::size_t ip) {
+  const long long e = part.i_elm(ip) > 0 ? part.i_elm(ip) - 1 : -1;
+  return fields_newton{f.element_list, f.node_list, f.G, e};
+}
+
+/* s1's deferred searches, then vpp_stage1's tail. */
+__global__ void push_s1_general_kernel(part_set part, fields_folded fields, double phi_search,
+                                       double* cx, diagnostics* diag, defer_queue dq) {
+  const std::size_t w0 = (blockIdx.x * std::size_t(blockDim.x) + threadIdx.x);
+  if (w0 % jgx::kWarp) return;
+  const std::size_t nw = gridDim.x * std::size_t(blockDim.x) / jgx::kWarp;
+  const std::size_t n  = part.n_records, nq = static_cast<std::size_t>(*dq.cnt);
+  for (std::size_t i = w0 / jgx::kWarp; i < nq; i += nw) {
+    const std::size_t ip = static_cast<std::size_t>(dq.list[i]);
+    const fields_newton fs = general_set(part, fields, ip);
+    int ifail = 0;
+    diagnostics my_diag;
+    kinetic_relativistic::find_particle_st<kFindRZNearbyDebug>(
+        part, ip, fs, dq.rz[i], dq.rz[n + i], phi_search, ifail, my_diag);
+    if (part.i_elm(ip) <= 0) {
+      for (int k = 0; k < 3; ++k) cx[k*n + ip] = 0.0;   /* lost: the carry vpp_stage1 leaves */
+    } else {
+      for (int k = 0; k < 3; ++k) part.x(ip, k) = dq.rz[k*n + i];
+    }
+    reduce_diag(diag, my_diag);
+  }
 }
 
 __global__ JGX_BOUNDS_PUSH void push_s2a_kernel(part_set part, fields_folded fields,
@@ -971,7 +1046,9 @@ __global__ JGX_BOUNDS_PUSH void push_s2a_kernel(part_set part, fields_folded fie
   __shared__ fld_slot sh_sl[kShmMaxE];
   __shared__ int      sh_ids[kShmMaxE];
   __shared__ int      sh_w[kBlock / 32];
-  const fields_s2a fs = stage_s2a_block(part, perm, fields, sh_sl, sh_ids, sh_w);
+  extern __shared__ double jgx_smreg[];
+  const fields_s2a fs = stage_s2a_block(part, perm, fields, sh_sl, sh_ids, sh_w,
+                                        sm_col{jgx_smreg + threadIdx.x});
   if (it >= part.n_records) return;
   const std::size_t ip = static_cast<std::size_t>(perm[it]);
   const std::size_t n = part.n_records;
@@ -1004,7 +1081,8 @@ __global__ JGX_BOUNDS_PUSH void push_s2b_kernel(part_set part, double mass, doub
 
 __global__ JGX_BOUNDS_NEWTON void push_s3_kernel(part_set part, fields_folded fields,
                                                  double phi_search, const double* crz,
-                                                 diagnostics* diag, const int* perm) {
+                                                 diagnostics* diag, const int* perm,
+                                                 defer_queue dq) {
   const std::size_t it = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   const fields_newton fs = newton_set(part, perm, fields);
   if (it >= part.n_records) return;
@@ -1017,7 +1095,29 @@ __global__ JGX_BOUNDS_NEWTON void push_s3_kernel(part_set part, fields_folded fi
   int ifail = 0;
   diagnostics my_diag;
   vpp_stage3(part, ip, fs, phi_search, rzphi, ifail, my_diag);
+  if (ifail == find_rz_nearby::kIfailDeferred) dq.push(ip, nullptr);
   reduce_diag(diag, my_diag);
+}
+
+/* s3's deferred searches, then vpp_stage3's tail. */
+__global__ void push_s3_general_kernel(part_set part, fields_folded fields, double phi_search,
+                                       const double* crz, diagnostics* diag, defer_queue dq) {
+  const std::size_t w0 = (blockIdx.x * std::size_t(blockDim.x) + threadIdx.x);
+  if (w0 % jgx::kWarp) return;
+  const std::size_t nw = gridDim.x * std::size_t(blockDim.x) / jgx::kWarp;
+  const std::size_t n  = part.n_records, nq = static_cast<std::size_t>(*dq.cnt);
+  for (std::size_t i = w0 / jgx::kWarp; i < nq; i += nw) {
+    const std::size_t ip = static_cast<std::size_t>(dq.list[i]);
+    const fields_newton fs = general_set(part, fields, ip);
+    double rzphi[3];
+    for (int k = 0; k < 3; ++k) rzphi[k] = crz[k*n + ip];
+    int ifail = 0;
+    diagnostics my_diag;
+    kinetic_relativistic::find_particle_st<kFindRZNearbyDebug>(
+        part, ip, fs, rzphi[0], rzphi[1], phi_search, ifail, my_diag);
+    for (int k = 0; k < 3; ++k) part.x(ip, k) = rzphi[k];
+    reduce_diag(diag, my_diag);
+  }
 }
 
 using jgx::device_buffer;
@@ -1129,6 +1229,31 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
   const device_buffer perm_buf (n_particles * sizeof(int));
   diagnostics* const diag_dev = static_cast<diagnostics*>(diag_buf.get());
 
+  /* --- the deferred searches' queue; 8 warps per block, 4 blocks per SM of an
+   * H100: more warps than queued particles ---------------------------------- */
+  const device_buffer dq_cnt (sizeof(int));
+  const device_buffer dq_list(n_particles * sizeof(int));
+  const device_buffer dq_rz  (3 * n_particles * sizeof(double));
+  const defer_queue dq{dq_cnt.as<int>(), dq_list.as<int>(), dq_rz.as<double>(), n_particles};
+  const unsigned grid_def = 4 * 132;
+
+  /* --- the stage's and s2a's shared columns of harmonics, dynamic shared
+   * memory per block; past 48 KB a kernel has to opt in, static and dynamic
+   * together ------------------------------------------------------------------ */
+  const std::size_t sm_fld = std::size_t(kSmTorN) * kBlock * sizeof(double);
+  {
+    static bool done = false;
+    if (!done && sm_fld > 0) {
+      done = true;
+      const auto opt_in = [](const void* k, const std::size_t b, const char* name) {
+        if (hipFuncSetAttribute(k, hipFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(b)) != hipSuccess)
+          std::fprintf(stderr, " jgx: shared-memory opt-in of %zu B failed for %s\n", b, name);
+      };
+      opt_in(reinterpret_cast<const void*>(&proj_stage_kernel), sm_fld, "proj_stage_kernel");
+      opt_in(reinterpret_cast<const void*>(&push_s2a_kernel),   sm_fld, "push_s2a_kernel");
+    }
+  }
+
   const unsigned grid_p = grid_for(n_particles, kBlock);
   const unsigned grid_e = static_cast<unsigned>(n_elements);
 
@@ -1157,7 +1282,7 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
     curr = part_set::from_soa(curr_base, *part_desc, n_particles);
 
     /* (3, 4) project: stage, then accumulate atomic-free */
-    proj_stage_kernel<<<grid_p, kBlock>>>(curr, f_stage, mass, time,
+    proj_stage_kernel<<<grid_p, kBlock, sm_fld>>>(curr, f_stage, mass, time,
                                           stg_Ppar.as<double>(),
                                           stg_Pperp.as<double>(),
                                           stg_jPhi.as<double>());
@@ -1167,8 +1292,11 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
         rhs, proj);
 
     /* (5) push */
+    hipMemsetAsync(dq.cnt, 0, sizeof(int));
     push_s1_kernel<<<grid_p, kBlock>>>(curr, f_push, mass, timestep, phi_search,
-                                       car_xyz.as<double>(), car_sf.as<double>(), diag_dev);
+                                       car_xyz.as<double>(), car_sf.as<double>(), diag_dev, dq);
+    push_s1_general_kernel<<<grid_def, kBlock>>>(curr, f_push, phi_search,
+                                                 car_xyz.as<double>(), diag_dev, dq);
     /* the resort: the particles in the order of the element search #1 found, for
      * s2a's slots and s3. Index only; the sort's buffers are free again, the
      * accumulate has read them. */
@@ -1178,14 +1306,17 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
     assign_slots<<<grid_p, kBlock>>>(curr.i_elm.data, n_particles, n_bins,
                                      cursors.as<int>(), slot.as<std::int32_t>());
     perm_from_slot<<<grid_p, kBlock>>>(slot.as<std::int32_t>(), perm_buf.as<int>(), n_particles);
-    push_s2a_kernel<<<grid_p, kBlock>>>(curr, f_push, time, timestep,
+    push_s2a_kernel<<<grid_p, kBlock, sm_fld>>>(curr, f_push, time, timestep,
                                         car_E.as<double>(), car_B.as<double>(), perm_buf.as<int>());
     push_s2b_kernel<<<grid_p, kBlock>>>(curr, mass, timestep,
                                         car_xyz.as<double>(), car_sf.as<double>(),
                                         car_E.as<double>(), car_B.as<double>(),
                                         car_rzphi.as<double>());
+    hipMemsetAsync(dq.cnt, 0, sizeof(int));
     push_s3_kernel<<<grid_p, kBlock>>>(curr, f_push, phi_search, car_rzphi.as<double>(),
-                                       diag_dev, perm_buf.as<int>());
+                                       diag_dev, perm_buf.as<int>(), dq);
+    push_s3_general_kernel<<<grid_def, kBlock>>>(curr, f_push, phi_search,
+                                                 car_rzphi.as<double>(), diag_dev, dq);
   }
 
   /* Undo the sorts: record rec goes back to the slot Fortran gave it. */

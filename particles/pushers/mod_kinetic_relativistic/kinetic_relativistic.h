@@ -123,8 +123,12 @@ JGX_HD inline void volume_preserving_second_half_step_jorek(PS& part, const std:
  * @param R_new, Z_new  where the particle has moved to
  * @param phi_search    the angle the global fallback searches at, worked out by
  *                      the facade -- see mod_find_rz_nearby.f90
+ *
+ * @tparam Defer  stop where the global fallback would run, leaving the particle
+ *                untouched and ifail = kIfailDeferred, for the caller to rerun
+ *                the search later (needs a geometry source).
  */
-template<bool Debug, class PS, class FS>
+template<bool Debug, bool Defer = false, class PS, class FS>
 JGX_HD inline void find_particle_st(PS& part, const std::size_t ip, const FS& fields,
                                     const double R_new, const double Z_new,
                                     const double phi_search,
@@ -139,13 +143,14 @@ JGX_HD inline void find_particle_st(PS& part, const std::size_t ip, const FS& fi
     /* The Fortran omits the optional phi, so the local interpolation runs at
      * p = 0. That is a reduced-MHD assumption: find_RZ_nearby stops on a
      * stellarator model when phi is absent. */
+    static_assert(!Defer || has_geometry<FS>::value, "deferring the fallback needs a geometry source");
     if constexpr (has_geometry<FS>::value) {
-        find_rz_nearby::find_RZ_nearby_geo<Debug>(fields.element_list, fields.node_list,
-                                                  fields.geometry(),
-                                                  R_old, Z_old, s_old, t_old, i_elm_old,
-                                                  R_new, Z_new, 0.0, phi_search,
-                                                  s_new, t_new, i_elm_new, ifail,
-                                                  not_found, bad_i_from, bad_i_to);
+        find_rz_nearby::find_RZ_nearby_geo<Debug, Defer>(fields.element_list, fields.node_list,
+                                                         fields.geometry(),
+                                                         R_old, Z_old, s_old, t_old, i_elm_old,
+                                                         R_new, Z_new, 0.0, phi_search,
+                                                         s_new, t_new, i_elm_new, ifail,
+                                                         not_found, bad_i_from, bad_i_to);
     } else {
         find_rz_nearby::find_RZ_nearby<Debug>(fields.element_list, fields.node_list,
                                               R_old, Z_old, s_old, t_old, i_elm_old,
@@ -153,6 +158,7 @@ JGX_HD inline void find_particle_st(PS& part, const std::size_t ip, const FS& fi
                                               s_new, t_new, i_elm_new, ifail,
                                               not_found, bad_i_from, bad_i_to);
     }
+    if (Defer && ifail == find_rz_nearby::kIfailDeferred) return;
 
     part.st(ip, 0) = s_new;
     part.st(ip, 1) = t_new;
