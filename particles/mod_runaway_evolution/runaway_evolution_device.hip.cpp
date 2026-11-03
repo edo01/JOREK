@@ -201,32 +201,6 @@ JGX_HD inline void for_modes(const tor_modes_sm& tm, F f) {
 using el_set_t = decltype(fields_set::element_list);
 using nd_set_t = decltype(fields_set::node_list);
 
-/* Where an evaluation reads its element's coefficients. vertex(kv) returns the
- * handle the other accessors take; geo() gives the size and the geometry already
- * multiplied by it, x*size, the product every reader forms. */
-struct coef_global {
-  const el_set_t& el;
-  const nd_set_t& nd;
-  const double*   C;
-  const double*   D;
-  std::size_t     ie;
-  JGX_HD std::size_t vertex(const int kv) const {
-    return static_cast<std::size_t>(el.vertex(ie, kv)) - 1;   /* 1-based in the mesh */
-  }
-  JGX_HD void geo(const std::size_t iv, const int kv, const int kf,
-                  double& sz, double& xR, double& xZ) const {
-    sz = el.size(ie, kv, kf);
-    xR = nd.x(iv, 0, kf, 0) * sz;
-    xZ = nd.x(iv, 0, kf, 1) * sz;
-  }
-  JGX_HD const double* c(const std::size_t iv, const int v, const int kf) const {
-    return C + ((iv*kNFold + static_cast<std::size_t>(v))*kNDeg + static_cast<std::size_t>(kf))*kNTor;
-  }
-  JGX_HD const double* d(const std::size_t iv, const int kf) const {
-    return D + (iv*kNDeg + static_cast<std::size_t>(kf))*kNTor;
-  }
-};
-
 /* The vertex/degree walk both evaluations share: geometry, then the per-variable
  * toroidal sums through `body(vh, kf, sz, h, hs, ht)`. */
 template<class Src, class Body>
@@ -328,10 +302,6 @@ struct fields_folded {
   const double* D = nullptr;   /* psi's deltas, (kt, kf, iv) */
   const double* G = nullptr;   /* per-element geometry rows, see geo_kernel */
   const int*    V = nullptr;   /* per-element vertex node indices, 0-based */
-
-  JGX_HD coef_global at(const std::size_t ie) const {
-    return coef_global{element_list, node_list, C, D, ie};
-  }
 };
 
 /* C = values - df*deltas for psi and U at time t (df as interp_PRZ computes it),
@@ -576,7 +546,7 @@ struct fields_stg {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     eval_slot(sl, j, f, ie, [&](const coef_ptr& src) { folded_B(src, s, t, phi, B, col); });
 #else
-    folded_B(f.at(ie), s, t, phi, B, col);   /* device kernels only; keeps the host pass compiling */
+    (void)ie; (void)s; (void)t; (void)phi; (void)B;   /* device kernels only */
 #endif
   }
 };
@@ -596,7 +566,7 @@ struct fields_s2a {
       folded_EB(src, f.interp, s, t, phi, E, B, psi, U, col);
     });
 #else
-    folded_EB(f.at(ie), f.interp, s, t, phi, E, B, psi, U, col);
+    (void)ie; (void)s; (void)t; (void)phi; (void)E; (void)B; (void)psi; (void)U;   /* device kernels only */
 #endif
   }
 };
@@ -1333,7 +1303,7 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
         rhs, proj);
 
     /* (5) push */
-    hipMemsetAsync(dq.cnt, 0, sizeof(int));
+    (void)hipMemsetAsync(dq.cnt, 0, sizeof(int));
     push_s1_kernel<<<grid_p, kBlock>>>(curr, f_push, mass, timestep, phi_search,
                                        car_xyz.as<double>(), car_sf.as<double>(), diag_dev, dq);
     push_s1_general_kernel<<<grid_def, kBlock>>>(curr, f_push, phi_search,
@@ -1353,7 +1323,7 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
                                         car_xyz.as<double>(), car_sf.as<double>(),
                                         car_E.as<double>(), car_B.as<double>(),
                                         car_rzphi.as<double>());
-    hipMemsetAsync(dq.cnt, 0, sizeof(int));
+    (void)hipMemsetAsync(dq.cnt, 0, sizeof(int));
     push_s3_kernel<<<grid_p, kBlock>>>(curr, f_push, phi_search, car_rzphi.as<double>(),
                                        diag_dev, perm_buf.as<int>(), dq);
     push_s3_general_kernel<<<grid_def, kBlock>>>(curr, f_push, phi_search,
