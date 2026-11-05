@@ -2,8 +2,6 @@
  * array in element order on the device. alpaka only.
  *
  * TODO: factor with jgx/common/device_sort.h.
- * TODO: aggregate the atomics per warp, as jgx/common/device_sort.h does; here
- * every particle takes its own atomic.
  *
  * A caller runs, per step:
  *
@@ -35,6 +33,36 @@ ALPAKA_FN_ACC inline int bin_of(int i_elm, int n_bins) {
   return (i_elm >= 1 && i_elm <= n_elements) ? i_elm - 1 : n_elements;
 }
 
+/* Aggregate the lanes of a warp that share a bin into one global atomic, as
+ * jgx/common/device_sort.h does. The input is nearly sorted already, so a warp's
+ * lanes usually want the same counter, which one atomic per lane serialises (on
+ * MI300A ~60x slower than the aggregated sort). Every lane of the warp runs every
+ * iteration, the ones with no particle too (have = false). pos_out, when given,
+ * receives the lane's own slot within the run its group reserved. */
+ALPAKA_FN_ACC inline void warp_bin_add(alpaka::onAcc::concepts::Acc auto const& acc,
+                                       int* counter, const bool have, const int key,
+                                       int* pos_out) {
+  namespace warp = alpaka::onAcc::warp;
+  const std::uint32_t lane = warp::getLaneIdx(acc);
+  const std::uint64_t lt   = (std::uint64_t(1) << lane) - 1u;
+
+  std::uint64_t active = warp::ballot(acc, have);
+  while (active) {
+    const std::uint32_t leader = static_cast<std::uint32_t>(alpaka::ffs(active) - 1);
+    const int lkey = warp::shfl(acc, key, leader);
+    const std::uint64_t peers = std::uint64_t(warp::ballot(acc, have && key == lkey)) & active;
+
+    int base = 0;
+    if (lane == leader) base = alpaka::onAcc::atomicAdd(acc, &counter[lkey], alpaka::popcount(peers));
+    base = warp::shfl(acc, base, leader);
+
+    if (pos_out != nullptr && ((peers >> lane) & 1u))
+      *pos_out = base + alpaka::popcount(peers & lt);
+
+    active &= ~peers;
+  }
+}
+
 struct count_bins {
   const int* i_elm;
   std::size_t n;
@@ -43,8 +71,9 @@ struct count_bins {
 
   ALPAKA_FN_ACC void operator()(alpaka::onAcc::concepts::Acc auto const& acc) const {
     const std::size_t j = alpaka_backend::thread_index(acc);
-    if (j >= n) return;
-    alpaka::onAcc::atomicAdd(acc, &hist[bin_of(i_elm[j], n_bins)], 1);
+    const bool have = (j < n);
+    const int key = have ? bin_of(i_elm[j], n_bins) : 0;
+    warp_bin_add(acc, hist, have, key, nullptr);
   }
 };
 
@@ -96,8 +125,8 @@ struct scan_bins {
   }
 };
 
-/* Where each particle goes: the atomic returns the cursor before the increment,
- * so an element's run is packed densely in an unspecified order. */
+/* Where each particle goes. `cursors` starts as a copy of the run starts, so a
+ * group's reservation packs its element's run densely. */
 struct assign_slots {
   const int* i_elm;
   std::size_t n;
@@ -107,9 +136,11 @@ struct assign_slots {
 
   ALPAKA_FN_ACC void operator()(alpaka::onAcc::concepts::Acc auto const& acc) const {
     const std::size_t j = alpaka_backend::thread_index(acc);
-    if (j >= n) return;
-    dst_slot[j] = static_cast<std::int32_t>(
-        alpaka::onAcc::atomicAdd(acc, &cursors[bin_of(i_elm[j], n_bins)], 1));
+    const bool have = (j < n);
+    const int key = have ? bin_of(i_elm[j], n_bins) : 0;
+    int pos = 0;
+    warp_bin_add(acc, cursors, have, key, &pos);
+    if (have) dst_slot[j] = static_cast<std::int32_t>(pos);
   }
 };
 

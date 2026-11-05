@@ -130,11 +130,36 @@ if(JGX_DEVICE STREQUAL "kokkos")
     "${CMAKE_CURRENT_SOURCE_DIR}/models/phys_module/phys_device.hip.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/particles/mod_runaway_evolution/runaway_evolution_device.kokkos.cpp")
 elseif(JGX_DEVICE STREQUAL "alpaka")
+  set(_jgx_re "${CMAKE_CURRENT_SOURCE_DIR}/particles/mod_runaway_evolution")
+  # alpaka has no launch bounds, so the register budget of the per-particle
+  # kernels is a compile option of their units (runaway_evolution_alpaka.h):
+  # these three take JGX_ALPAKA_BOUND_OPTIONS, the others nothing.
+  set(JGX_ALPAKA_BOUNDED_SOURCES
+    "${_jgx_re}/runaway_evolution_stage.alpaka.cpp"
+    "${_jgx_re}/runaway_evolution_push.alpaka.cpp"
+    "${_jgx_re}/runaway_evolution_search.alpaka.cpp")
   set(JGX_DEVICE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/jgx/cpp/backends/alpaka/jgx_backend_alpaka.alpaka.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/jgx/cpp/backends/alpaka/jgx_pack_alpaka.alpaka.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/models/phys_module/phys_device.hip.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/particles/mod_runaway_evolution/runaway_evolution_device.alpaka.cpp")
+    "${_jgx_re}/runaway_evolution_device.alpaka.cpp"
+    "${_jgx_re}/runaway_evolution_accumulate.alpaka.cpp"
+    "${_jgx_re}/runaway_evolution_general.alpaka.cpp"
+    ${JGX_ALPAKA_BOUNDED_SOURCES})
+  # The HIP launcher's defaults: on AMD the 256-thread block alone (without it
+  # the compiler assumes 1024 threads and caps a thread at 128 VGPRs); on NVIDIA
+  # 4 blocks of 256 threads per SM, 64 registers.
+  set(JGX_ALPAKA_BOUND_OPTIONS "" CACHE STRING
+    "alpaka: compile options of the stage, push and search units in place of launch bounds (empty: the vendor default)")
+  if(JGX_ALPAKA_BOUND_OPTIONS)
+    set(_jgx_bound "${JGX_ALPAKA_BOUND_OPTIONS}")
+  elseif(JGX_DEVICE_ARCH MATCHES "gfx")
+    set(_jgx_bound "--gpu-max-threads-per-block=256")
+  else()
+    set(_jgx_bound "-maxrregcount=64")
+  endif()
+  set_source_files_properties(${JGX_ALPAKA_BOUNDED_SOURCES} PROPERTIES COMPILE_OPTIONS "${_jgx_bound}")
+  message(STATUS "JGX alpaka: stage/push/search units compiled with ${_jgx_bound}")
 else()
   set(JGX_DEVICE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/jgx/cpp/backends/hip/jgx_backend_hip.hip.cpp"
