@@ -21,6 +21,19 @@ endif()
 # Host-visible: "a device backend is present"
 target_compile_definitions(jorek_common INTERFACE JGX_HAS_DEVICE)
 
+# The axis search (find_RZ.h): a point the local search lost near the magnetic
+# axis is tried first in the wedges its polar angle points at, before the scan
+# over every element. Measured on AMD only, so it is on by default there.
+if(JGX_DEVICE_ARCH MATCHES "gfx")
+  set(_jgx_axis_default ON)
+else()
+  set(_jgx_axis_default OFF)
+endif()
+option(JGX_AXIS_SEARCH "Locate points near the magnetic axis from their polar angle" ${_jgx_axis_default})
+if(JGX_AXIS_SEARCH)
+  target_compile_definitions(jorek_common INTERFACE JGX_AXIS_SEARCH)
+endif()
+
 if(JGX_DEVICE STREQUAL "openmp")
   include(JgxDeviceOpenMP)
   return()

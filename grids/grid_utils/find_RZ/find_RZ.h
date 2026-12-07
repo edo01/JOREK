@@ -91,6 +91,45 @@ namespace find_rz
         return false;
     } // find_RZ_single
 
+    /* The axis search, for a point the local search lost near the magnetic axis
+     * (JGX_AXIS_SEARCH). The first ring of a polar mesh is elements 1..nr, side 3
+     * (s=0) on the axis (neighbour < 0), sides 0 / 2 the previous / next wedge,
+     * equal wedge angles. Try the wedge the polar angle points at and its two
+     * neighbours; false (scan as before) when the mesh does not look so. */
+    template<class ES, class NS>
+    JGX_HD inline bool find_RZ_axis(const ES& el, const NS& nd,
+                                    const double R_find, const double Z_find,
+                                    const double phi_find,
+                                    double& R_out, double& Z_out, int& ielm_out,
+                                    double& s_out, double& t_out, int& ifail) {
+        if (el.n_records < 2 || el.neighbours(0, 3) >= 0) return false;
+        const int nr = el.neighbours(0, 0);   // the wedge before the first is the last
+        if (nr < 2 || nr > static_cast<int>(el.n_records) ||
+            el.neighbours(static_cast<std::size_t>(nr) - 1, 2) != 1) return false;
+        double Ra, Za, R0, Z0, R1, Z1, d[6];   // d: derivatives, unused
+        interp::interp_RZP_1(el, nd, 0, 0.0, 0.0, phi_find, Ra, d[0], d[1], d[2], Za, d[3], d[4], d[5]);
+        interp::interp_RZP_1(el, nd, 0, 1.0, 0.0, phi_find, R0, d[0], d[1], d[2], Z0, d[3], d[4], d[5]);
+        interp::interp_RZP_1(el, nd, 0, 1.0, 1.0, phi_find, R1, d[0], d[1], d[2], Z1, d[3], d[4], d[5]);
+        constexpr double two_pi = 6.283185307179586;
+        const double a0 = std::atan2(Z0 - Za, R0 - Ra);
+        double da = std::atan2(Z1 - Za, R1 - Ra) - a0;   // the first wedge's signed angle
+        da -= two_pi * std::floor(da / two_pi + 0.5);
+        if (da == 0.0) return false;
+        double u = (std::atan2(Z_find - Za, R_find - Ra) - a0) / da;   // in wedges
+        u -= nr * std::floor(u / nr);
+        const int k = static_cast<int>(u) % nr;
+        constexpr int off[3] = {0, -1, 1};
+        for (int j = 0; j < 3; ++j) {
+            const int ie = (k + off[j] + nr) % nr;
+            if (find_RZ_single(el, nd, static_cast<std::size_t>(ie), R_find, Z_find, phi_find,
+                               R_out, Z_out, s_out, t_out, ifail)) {
+                ielm_out = ie + 1;
+                return true;
+            }
+        }
+        return false;
+    } // find_RZ_axis
+
     /**
      * find_RZ_general -- locate (R_find, Z_find) anywhere in the mesh.
      *
@@ -123,6 +162,13 @@ namespace find_rz
                                        double& R_out, double& Z_out, int& ielm_out,
                                        double& s_out, double& t_out,
                                        int& ifail, int& checked_elms) {
+#if defined(JGX_AXIS_SEARCH)
+        if (find_RZ_axis(el, nd, R_find, Z_find, phi_find,
+                         R_out, Z_out, ielm_out, s_out, t_out, ifail)) {
+            checked_elms = 1;
+            return;
+        }
+#endif
         ielm_out = 0;
         ifail    = 99;
 
