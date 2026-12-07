@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 #if defined(JGX_OPENMP_AMD) && defined(__AMDGCN__)
 #define JGX_OMP_AMD_DEVICE 1
@@ -74,6 +75,21 @@ inline void block_fetch_or(T* p, const T v) {
 #pragma omp atomic update
   *p |= v;
 }
+#if defined(__NVCOMPILER)
+/* nvc++ 25.11 has no atomic compare: exchange, and a loser puts the old value
+ * back. Used only to elect the first error diagnostic. */
+template<class T>
+inline bool cas(T* p, T expected, const T desired) {
+  T old;
+#pragma omp atomic capture
+  { old = *p; *p = desired; }
+  if (old != expected) {
+#pragma omp atomic write
+    *p = old;
+  }
+  return old == expected;
+}
+#else
 template<class T>
 inline bool cas(T* p, T expected, const T desired) {
   T old;
@@ -81,6 +97,7 @@ inline bool cas(T* p, T expected, const T desired) {
   { old = *p; if (*p == expected) { *p = desired; } }
   return old == expected;
 }
+#endif
 #endif
 
 /* A functor in device memory, read back in the kernel. On AMD the words go
@@ -104,10 +121,17 @@ inline F load_args(const F* p) {
 template<unsigned T, class F>
 void blocks(const int grid, const F* fd) {
 #pragma omp target teams num_teams(grid) thread_limit(T) is_device_ptr(fd)
+  { /* braces: nvc++ 25.11 gives a parallel region nested directly in teams one
+     * warp less (224 of 256 threads); inside a block it gives all T */
 #pragma omp parallel num_threads(T)
-  {
-    const F f = load_args(fd);
-    f(omp_get_team_num(), omp_get_thread_num());
+    {
+      const F f = load_args(fd);
+#if defined(__NVCOMPILER) && defined(JGX_OMP_CHECK_THREADS)
+      if (omp_get_team_num() == 0 && omp_get_thread_num() == 0 && omp_get_num_threads() != (int)T)
+        printf("jgx omp: blocks got %d of %d threads\n", omp_get_num_threads(), (int)T);
+#endif
+      f(omp_get_team_num(), omp_get_thread_num());
+    }
   }
 }
 
@@ -116,11 +140,19 @@ template<unsigned T, class Shm, class F>
 void blocks_shm(const int grid, const F* fd) {
 #pragma omp target teams num_teams(grid) thread_limit(T) is_device_ptr(fd)
   {
+#if defined(__NVCOMPILER)
+    Shm sh;   /* nvc++: declared in the teams region = team (CUDA shared) memory */
+#else
     static Shm sh;
 #pragma omp allocate(sh) allocator(omp_pteam_mem_alloc)
+#endif
 #pragma omp parallel num_threads(T)
     {
       const F f = load_args(fd);
+#if defined(__NVCOMPILER) && defined(JGX_OMP_CHECK_THREADS)
+      if (omp_get_team_num() == 0 && omp_get_thread_num() == 0 && omp_get_num_threads() != (int)T)
+        printf("jgx omp: blocks_shm got %d of %d threads\n", omp_get_num_threads(), (int)T);
+#endif
       f(omp_get_team_num(), omp_get_thread_num(), sh);
     }
   }
@@ -129,14 +161,26 @@ void blocks_shm(const int grid, const F* fd) {
 /* f(i) for i in [0, n), 256 threads per team. */
 template<class F>
 void for_n(const std::size_t n, const F* fd) {
+#if defined(__NVCOMPILER)
+  /* nvc++ may run a team short of the threads asked for; no barrier here, so
+   * the combined construct, which covers every i whatever the team size. */
+#pragma omp target teams distribute parallel for thread_limit(256) is_device_ptr(fd)
+  for (std::size_t i = 0; i < n; ++i) {
+    const F f = load_args(fd);
+    f(i);
+  }
+  return;
+#endif
   const int grid = static_cast<int>((n + 255) / 256);
 #pragma omp target teams num_teams(grid) thread_limit(256) is_device_ptr(fd)
+  { /* braces: see blocks */
 #pragma omp parallel num_threads(256)
-  {
-    const F f = load_args(fd);
-    const std::size_t i = static_cast<std::size_t>(omp_get_team_num()) * 256 +
-                          static_cast<std::size_t>(omp_get_thread_num());
-    if (i < n) f(i);
+    {
+      const F f = load_args(fd);
+      const std::size_t i = static_cast<std::size_t>(omp_get_team_num()) * 256 +
+                            static_cast<std::size_t>(omp_get_thread_num());
+      if (i < n) f(i);
+    }
   }
 }
 

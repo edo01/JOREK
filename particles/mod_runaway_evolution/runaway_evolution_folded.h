@@ -213,17 +213,18 @@ JGX_HD inline void folded_walk(const Src& src, const double s, const double t,
 }
 
 /* calc_B_reduced from folded coefficients: psi's s/t derivatives only. col says
- * where the harmonics live. */
+ * where the harmonics live. Lambdas here list their captures: nvc++ 25.11 device
+ * code reads garbage through a default [&] closure passed to a template. */
 template<class Src, class OutView, class Col>
 JGX_HD inline void folded_B(const Src& src, const double s, const double t, const double phi,
                             OutView B, const Col col) {
   double R, R_s, R_t, Z, Z_s, Z_t, ps = 0.0, pt = 0.0;
   const auto tm = make_modes(phi, col);
   folded_walk(src, s, t, R, R_s, R_t, Z, Z_s, Z_t,
-       [&](auto vh, int kf, double sz, double, double hs, double ht) {
+       [&src, &tm, &ps, &pt](auto vh, int kf, double sz, double, double hs, double ht) {
          const auto c = src.c(vh, 0, kf);
          double v = 0.0;
-         for_modes(tm, [&](const int kt, const double z, double) { v += c[kt] * z; });
+         for_modes(tm, [&v, c](const int kt, const double z, double) { v += c[kt] * z; });
          v *= sz;
          ps += v * hs;  pt += v * ht;
        });
@@ -249,12 +250,13 @@ JGX_HD inline void folded_EB(const Src& src, const Interp& interp,
   /* psi's time sum shares the harmonic pass; each sum keeps its own order */
   const auto tm = make_modes(phi, col);
   folded_walk(src, s, t, R, R_s, R_t, Z, Z_s, Z_t,
-       [&](auto vh, int kf, double sz, double h, double hs, double ht) {
+       [&src, &tm, want_pt, &p0, &p0s, &p0t, &p1, &p1s, &p1t, &p1p, &pd0]
+       (auto vh, int kf, double sz, double h, double hs, double ht) {
          const auto c0 = src.c(vh, 0, kf);
          const auto c1 = src.c(vh, 1, kf);
          const auto d0 = want_pt ? src.d(vh, kf) : decltype(src.d(vh, kf))(nullptr);
          double v0 = 0.0, v1 = 0.0, vp1 = 0.0, w0 = 0.0;
-         for_modes(tm, [&](const int kt, const double z, const double dz) {
+         for_modes(tm, [&v0, &v1, &vp1, &w0, c0, c1, d0, want_pt](const int kt, const double z, const double dz) {
            v0  += c0[kt] * z;
            v1  += c1[kt] * z;
            vp1 += c1[kt] * dz;
@@ -513,7 +515,7 @@ struct fields_stg {
                              const double s, const double t, const double phi,
                              OutView B) const {
 #if defined(JGX_RE_DEVICE_PASS)
-    eval_slot(vote, sl, j, f, ie, [&](const auto& src) { folded_B(src, s, t, phi, B, col); });
+    eval_slot(vote, sl, j, f, ie, [this, s, t, phi, B](const auto& src) { folded_B(src, s, t, phi, B, col); });
 #else
     (void)ie; (void)s; (void)t; (void)phi; (void)B;   /* device kernels only */
 #endif
@@ -533,7 +535,7 @@ struct fields_s2a {
                                   const double s, const double t, const double phi,
                                   OutView E, OutView B, double& psi, double& U) const {
 #if defined(JGX_RE_DEVICE_PASS)
-    eval_slot(vote, sl, j, f, ie, [&](const auto& src) {
+    eval_slot(vote, sl, j, f, ie, [this, s, t, phi, E, B, &psi, &U](const auto& src) {
       folded_EB(src, f.interp, s, t, phi, E, B, psi, U, col);
     });
 #else

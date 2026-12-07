@@ -95,13 +95,19 @@ void jgx_c_scatter(void* dst_soa, const void* src_soa, const jgx_record_desc* r,
   const int grid = static_cast<int>((n_records + 255) / 256);
   #pragma omp target teams num_teams(grid) thread_limit(256) \
       is_device_ptr(dst_base, src_base, dst_slot, pd)
+#if defined(__NVCOMPILER)
+  { /* braces: nvc++ gives a parallel nested directly in teams 224 of 256 threads */
+#endif
   #pragma omp parallel num_threads(256)
-  {
-    const std::size_t rec = static_cast<std::size_t>(omp_get_team_num()) * 256 +
-                            static_cast<std::size_t>(omp_get_thread_num());
-    if (rec < n_records)
-      ob::scatter_one(pd, dst_base, src_base, n_records, rec, static_cast<std::size_t>(dst_slot[rec]));
+    {
+      const std::size_t rec = static_cast<std::size_t>(omp_get_team_num()) * 256 +
+                              static_cast<std::size_t>(omp_get_thread_num());
+      if (rec < n_records)
+        ob::scatter_one(pd, dst_base, src_base, n_records, rec, static_cast<std::size_t>(dst_slot[rec]));
+    }
+#if defined(__NVCOMPILER)
   }
+#endif
 }
 
 } /* extern "C" */

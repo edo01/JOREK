@@ -74,10 +74,15 @@ void bin_groups(const int* i_elm, const std::size_t n, const int n_bins, int* co
 #pragma omp target teams num_teams(league) thread_limit(kBinTeam) \
     is_device_ptr(i_elm, counter, out, idx_dst, idx_src, plan, dst, src)
   {
+#if defined(__NVCOMPILER)
+    int sk[kBinTeam];     /* nvc++: teams-region locals are team memory */
+    int base[kBinTeam];
+#else
     static int sk[kBinTeam];
 #pragma omp allocate(sk) allocator(omp_pteam_mem_alloc)
     static int base[kBinTeam];
 #pragma omp allocate(base) allocator(omp_pteam_mem_alloc)
+#endif
 #pragma omp parallel num_threads(kBinTeam)
     {
       const int r = omp_get_thread_num();
@@ -138,21 +143,61 @@ inline void scan_bins(int* hist, int* offsets, int* cursors, int* run_len, int n
 #pragma omp target teams num_teams(1) thread_limit(kScanThreads) \
     is_device_ptr(hist, offsets, cursors, run_len)
   {
+#if defined(__NVCOMPILER)
+    int buf[kScanThreads];
+    int carry;
+#else
     static int buf[kScanThreads];
 #pragma omp allocate(buf) allocator(omp_pteam_mem_alloc)
     static int carry;
 #pragma omp allocate(carry) allocator(omp_pteam_mem_alloc)
+#endif
 #pragma omp parallel num_threads(kScanThreads)
     {
       const int t = omp_get_thread_num();
+#if defined(__NVCOMPILER)
+      /* the threads the team got: nvc++ may give fewer than asked (352 of 1024
+       * measured on an H100), so the stride and the carry follow nt */
+      const int nt = omp_get_num_threads();
+#else
+      constexpr int nt = static_cast<int>(kScanThreads);
+#endif
+#if defined(__NVCOMPILER)
+      /* nvc++ barriers are slow (~0.7 us): a blocked scan, ~2 log2(nt) barriers
+       * instead of 2 log2(nt) per chunk of nt bins. Thread t owns a segment. */
+      {
+        const int seg = (n_bins + nt - 1) / nt;
+        const int lo = t * seg < n_bins ? t * seg : n_bins;
+        const int hi = lo + seg < n_bins ? lo + seg : n_bins;
+        int sum = 0;
+        for (int i = lo; i < hi; ++i) sum += hist[i];
+        buf[t] = sum;
+        openmp_backend::block_sync();
+        for (int off = 1; off < nt; off <<= 1) {
+          const int x = (t >= off) ? buf[t - off] : 0;
+          openmp_backend::block_sync();
+          buf[t] += x;
+          openmp_backend::block_sync();
+        }
+        int run = buf[t] - sum;   /* exclusive start of this segment */
+        for (int i = lo; i < hi; ++i) {
+          const int v = hist[i];
+          offsets[i] = run;
+          cursors[i] = run;
+          run_len[i] = v;
+          hist[i]    = 0;
+          run += v;
+        }
+      }
+#else
       if (t == 0) carry = 0;
       openmp_backend::block_sync();
-      for (int base = 0; base < n_bins; base += kScanThreads) {
+      for (int base = 0; base < n_bins; base += nt) {
         const int i = base + t;
         const int v = (i < n_bins) ? hist[i] : 0;
         buf[t] = v;
         openmp_backend::block_sync();
-        for (int off = 1; off < kScanThreads; off <<= 1) {
+        for (int off = 1; off < nt; off <<= 1) {
           const int x = (t >= off) ? buf[t - off] : 0;
           openmp_backend::block_sync();
           buf[t] += x;
@@ -166,9 +211,10 @@ inline void scan_bins(int* hist, int* offsets, int* cursors, int* run_len, int n
           hist[i]    = 0;
         }
         openmp_backend::block_sync();
-        if (t == kScanThreads - 1) carry += buf[kScanThreads - 1];
+        if (t == nt - 1) carry += buf[nt - 1];
         openmp_backend::block_sync();
       }
+#endif
     }
   }
 }
