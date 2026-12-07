@@ -1,0 +1,11 @@
+{
+  "run": "tokcpu_5248474_03_tok_jet_n15_FH32",
+  "machine": "TOK, 4 nodes x 2 AMD EPYC 9754, 4 x 4 MPI ranks x 64 OpenMP threads",
+  "case": "JET, n_tor 15, 1e7 markers, Fortran particle loop",
+  "step": 2,
+  "unit": "seconds per fluid step",
+  "particle_mean": 630.69011,
+  "particle_max": 649.87641,
+  "projection_mean": 19.6882,
+  "fluid_mean": 7.27247
+}

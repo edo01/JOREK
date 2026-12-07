@@ -1,0 +1,5 @@
+# the figures and the data of the paper are part of the repository
+!*.png
+!*.csv
+!*.pdf
+__pycache__/

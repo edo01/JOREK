@@ -1,0 +1,61 @@
+{
+ "HIP": {
+  "push_s2a_kernel": 3.364704148,
+  "proj_accumulate_kernel": 1.658483556,
+  "proj_stage_kernel": 1.615409408,
+  "push_s1_kernel": 1.381293963,
+  "push_s3_kernel": 0.925800995,
+  "scatter_record": 0.88216668,
+  "push_s2b_kernel": 0.697736946,
+  "scan_bins": 0.245457654,
+  "push_s3_general": 0.168690033,
+  "count_bins": 0.151678511,
+  "assign_slots": 0.149156882,
+  "push_s1_general": 0.144854628,
+  "scatter_index": 0.071571777,
+  "perm_from_slot": 0.036381639
+ },
+ "alpaka": {
+  "push_s2a_kernel": 3.370892469,
+  "proj_accumulate_kernel": 1.660906539,
+  "proj_stage_kernel": 1.613419104,
+  "push_s1_kernel": 1.409773905,
+  "push_s3_kernel": 0.937105083,
+  "scatter_record": 0.887312516,
+  "push_s2b_kernel": 0.69944947,
+  "scan_bins": 0.245866829,
+  "push_s3_general": 0.167276358,
+  "count_bins": 0.152157086,
+  "assign_slots": 0.149913653,
+  "push_s1_general": 0.140824081,
+  "scatter_index": 0.071576629,
+  "perm_from_slot": 0.036214273,
+  "zero_count": 0.012490742
+ },
+ "Kokkos": {
+  "push_s2a_kernel": 3.234320301,
+  "proj_accumulate_kernel": 1.897613905,
+  "proj_stage_kernel": 1.764851823,
+  "push_s1_kernel": 1.403130974,
+  "push_s3_kernel": 0.939328091,
+  "scatter_record": 0.916392286,
+  "push_s2b_kernel": 0.801359773,
+  "scan_bins": 0.332978288,
+  "push_s3_general": 0.184063194,
+  "push_s1_general": 0.158389177,
+  "count_bins_grp1": 0.147246371,
+  "count_bins_grp0": 0.103394256,
+  "scatter_index": 0.074792682,
+  "perm_from_slot": 0.055756751,
+  "zero_count": 0.013533387
+ },
+ "OpenMP": {
+  "nvkernel__ZN165_INTERNAL_142__pitagora_scratch_userexternal_": 10.045960285,
+  "proj_accumulate_kernel": 5.275558808,
+  "push_s1_kernel": 4.595972935,
+  "nvkernel__ZN3jgx11sort_detail10bin_groupsILNS0_8bin_modeE1EE": 3.864835416,
+  "proj_stage_kernel": 3.776638437,
+  "nvkernel__ZN3jgx11sort_detail10bin_groupsILNS0_8bin_modeE2EE": 1.610192144,
+  "scan_bins": 0.709815566
+ }
+}
