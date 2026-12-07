@@ -58,8 +58,14 @@ constexpr unsigned kBlock = 256;             /* the per-particle kernels */
 
 /* Particles whose factor vectors are held in shared memory at once. The runs are
  * n_particles/n_elements long, about a hundred per rank at production sizes, so
- * one tile usually covers a whole run. */
+ * one tile usually covers a whole run. On MI300A (64 KB LDS per CU) a tile of
+ * 128 takes 35 KB at n_tor = 15 and leaves one accumulate block per CU; 64 fits
+ * three and is faster (measured at n_tor = 15 only). */
+#if defined(JGX_RE_AMD)
+constexpr int kProjTile = 64;
+#else
 constexpr int kProjTile = 128;
+#endif
 
 /* Row widths padded to an odd number of doubles. In the cooperative store one
  * lane owns a tile particle and writes its whole row, so for a fixed column the
