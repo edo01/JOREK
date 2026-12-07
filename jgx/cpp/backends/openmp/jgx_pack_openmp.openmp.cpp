@@ -1,10 +1,12 @@
 /* jgx/cpp/backends/openmp/jgx_pack_openmp.openmp.cpp -- the OpenMP offload
  * kernels for the AoS<->SoA transposition and the permutation of a packed block.
+ * The transpositions run once per call; the permutation once per step.
  */
 #include "jgx/jgx_c_api.h"
 #include "jgx/data/record_api.h"
 #include "jgx/data/pack.h"
 #include "jgx/device.h"
+#include "jgx/cpp/backends/openmp/openmp_scatter.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -86,25 +88,20 @@ void jgx_c_unpack(void* aos_base, const void* soa_base,
 void jgx_c_scatter(void* dst_soa, const void* src_soa, const jgx_record_desc* r,
                    size_t n_records, const int32_t* dst_slot) {
   if (n_records == 0) return;
-  const jgx_record_desc rd = *r;
-  const record_spans s = spans_of(rd, n_records);
-  const int n_fields = rd.n_fields;
-  const std::size_t widest = s.widest;
-  char* const dst = static_cast<char*>(dst_soa);
-  const char* const src = static_cast<const char*>(src_soa);
-
-  #pragma omp target teams distribute parallel for collapse(2) \
-      is_device_ptr(dst, src, dst_slot) map(to: rd, s)
-  for (int f = 0; f < n_fields; ++f)
-    for (std::size_t i = 0; i < widest; ++i) {
-      if (i >= s.n_elems[f]) continue;
-      const std::size_t rec = i % n_records, j = i / n_records;
-      jgx::data::copy_elem(
-          dst + s.off[f] + jgx::data::soa_offset(rd.field[f], n_records,
-                                                 std::size_t(dst_slot[rec]), j),
-          src + s.off[f] + jgx::data::soa_offset(rd.field[f], n_records, rec, j),
-          s.elem_size[f]);
-    }
+  namespace ob = jgx::openmp_backend;
+  const ob::scatter_plan* pd = ob::device_plan(*r, n_records);
+  char* const dst_base = static_cast<char*>(dst_soa);
+  const char* const src_base = static_cast<const char*>(src_soa);
+  const int grid = static_cast<int>((n_records + 255) / 256);
+  #pragma omp target teams num_teams(grid) thread_limit(256) \
+      is_device_ptr(dst_base, src_base, dst_slot, pd)
+  #pragma omp parallel num_threads(256)
+  {
+    const std::size_t rec = static_cast<std::size_t>(omp_get_team_num()) * 256 +
+                            static_cast<std::size_t>(omp_get_thread_num());
+    if (rec < n_records)
+      ob::scatter_one(pd, dst_base, src_base, n_records, rec, static_cast<std::size_t>(dst_slot[rec]));
+  }
 }
 
 } /* extern "C" */

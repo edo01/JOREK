@@ -1,19 +1,24 @@
-/* jgx/common/device_sort_openmp.h -- the counting sort that puts a particle
- * array in element order on the device. OpenMP offload only.
- *
- * TODO: factor with jgx/common/device_sort.h.
- * TODO: every particle takes its own atomic; jgx/common/device_sort.h aggregates
- * them per warp.
+/* jgx/common/device_sort_openmp.h -- the counting sort of jgx/common/device_sort.h
+ * for OpenMP offload, which has no warp ballot or shuffle.
  *
  * A caller runs, per step:
  *
  *   count_bins / scan_bins / assign_slots -- the run start and length of every
  *      element, and the destination slot of every particle;
- *   jgx_c_scatter                         -- the move itself;
- *   scatter_index                         -- the original index, travelling with
- *      the record.
+ *   jgx_c_scatter                         -- the move itself.
  *
- * Each function below is one launch.
+ * The particles arrive nearly sorted, so the HIP sort aggregates the lanes of a
+ * warp that share a bin into one atomic (warp_bin_add). Here the keys of a group
+ * of kGroup consecutive threads go to team memory, and each thread walks its
+ * group's keys for the first thread with its key, its rank among them and their
+ * number; the first reserves that many with one atomic. Same aggregation, same
+ * order within a group as warp_bin_add.
+ *
+ * Every launch is synchronous, so the sort takes as few as it can: the count can
+ * run in the tail of the kernel that settles the elements (block_count), and the
+ * assign moves the records itself (assign_scatter) with the original index
+ * riding along, or, for an index-only sort, writes the permutation
+ * (assign_perm).
  */
 #ifndef JGX_COMMON_DEVICE_SORT_OPENMP_H
 #define JGX_COMMON_DEVICE_SORT_OPENMP_H
@@ -22,6 +27,8 @@
 #include "jgx/macros.h"
 
 #if defined(JGX_DEVICE_OPENMP)
+
+#include "jgx/cpp/backends/openmp/openmp_scatter.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -35,84 +42,175 @@ inline int bin_of(int i_elm, int n_bins) {
   return (i_elm >= 1 && i_elm <= n_elements) ? i_elm - 1 : n_elements;
 }
 
-inline void count_bins(const int* i_elm, std::size_t n, int n_bins, int* hist) {
-  #pragma omp target teams distribute parallel for is_device_ptr(i_elm, hist)
-  for (std::size_t j = 0; j < n; ++j) {
-    const int b = bin_of(i_elm[j], n_bins);
-    #pragma omp atomic update
-    hist[b] += 1;
+namespace sort_detail {
+
+constexpr int kBinTeam = 256;
+constexpr int kGroup   = openmp_backend::kWarp;
+
+enum bin_mode { kCount, kSlot, kPerm };
+
+/* A group's keys are in sk (kGroup consecutive threads, -1 for none): the first
+ * thread with this thread's key, its rank among them and their number. */
+inline void group_of(const int* sk, const int r, const int key, int& first, int& before, int& total) {
+  const int g0 = r - r % kGroup;
+  first = r; before = 0; total = 0;
+#pragma unroll 8
+  for (int q = g0 + kGroup - 1; q >= g0; --q) {
+    const bool eq = (sk[q] == key);
+    first   = eq ? q : first;
+    before += (eq && q < r) ? 1 : 0;
+    total  += eq ? 1 : 0;
   }
+}
+
+/* kCount: counter[key] += group total. kSlot: out[j] = slot when out is given,
+ * idx_dst[slot] = idx_src[j] when idx_dst is, and record j moved to the slot of
+ * the block dst when plan is. kPerm: out[slot] = j. */
+template<bin_mode M>
+void bin_groups(const int* i_elm, const std::size_t n, const int n_bins, int* counter,
+                std::int32_t* out, std::int32_t* idx_dst, const std::int32_t* idx_src,
+                const openmp_backend::scatter_plan* plan, char* dst, const char* src) {
+  const int league = static_cast<int>((n + kBinTeam - 1) / kBinTeam);
+#pragma omp target teams num_teams(league) thread_limit(kBinTeam) \
+    is_device_ptr(i_elm, counter, out, idx_dst, idx_src, plan, dst, src)
+  {
+    static int sk[kBinTeam];
+#pragma omp allocate(sk) allocator(omp_pteam_mem_alloc)
+    static int base[kBinTeam];
+#pragma omp allocate(base) allocator(omp_pteam_mem_alloc)
+#pragma omp parallel num_threads(kBinTeam)
+    {
+      const int r = omp_get_thread_num();
+      const std::size_t j = static_cast<std::size_t>(omp_get_team_num()) * kBinTeam + r;
+      const bool have = j < n;
+      const int key = have ? bin_of(i_elm[j], n_bins) : -1;
+      sk[r] = key;
+      openmp_backend::block_sync();
+      int first, before, total;
+      group_of(sk, r, key, first, before, total);
+      if constexpr (M == kCount) {
+        if (have && first == r) openmp_backend::fetch_add(&counter[key], total);
+      } else {
+        if (have && first == r) base[r] = openmp_backend::fetch_add(&counter[key], total);
+        openmp_backend::block_sync();
+        if (have) {
+          const int pos = base[first] + before;
+          if constexpr (M == kSlot) {
+            if (out != nullptr) out[j] = static_cast<std::int32_t>(pos);
+            if (idx_dst != nullptr) idx_dst[pos] = idx_src[j];
+            if (plan != nullptr) openmp_backend::scatter_one(plan, dst, src, n, j, static_cast<std::size_t>(pos));
+          } else {
+            out[pos] = static_cast<std::int32_t>(j);
+          }
+        }
+      }
+    }
+  }
+}
+
+} /* namespace sort_detail */
+
+inline void count_bins(const int* i_elm, std::size_t n, int n_bins, int* hist) {
+  sort_detail::bin_groups<sort_detail::kCount>(i_elm, n, n_bins, hist, nullptr, nullptr, nullptr,
+                                               nullptr, nullptr, nullptr);
+}
+
+/* count_bins inside another kernel, every thread of a kBinTeam-thread block, once
+ * its particle's element is final (have: the thread holds one). sk: kBinTeam ints
+ * of team memory. */
+inline void block_count(int* sk, const int r, const bool have, const int i_elm, const int n_bins,
+                        int* hist) {
+  const int key = have ? bin_of(i_elm, n_bins) : -1;
+  sk[r] = key;
+  openmp_backend::block_sync();
+  int first, before, total;
+  sort_detail::group_of(sk, r, key, first, before, total);
+  if (have && first == r) openmp_backend::fetch_add(&hist[key], total);
 }
 
 /* The threads of the one-team scan over the bins. */
 constexpr int kScanThreads = 1024;
 
-/* Exclusive scan of the histogram, one team, chunk by chunk. It emits the run
- * starts twice (offsets for the accumulate, cursors for assign_slots), the
- * counts, and zeroes the histogram behind the read.
- *
- * Each inner loop ends at the team's barrier; the reads of a doubling pass are
- * staged in `prev` so that its writes do not race them. */
-inline void scan_bins(int* hist, int* offsets, int* cursors, int* run_len,
-                      int n_bins) {
-  #pragma omp target teams num_teams(1) is_device_ptr(hist, offsets, cursors, run_len)
+/* Exclusive scan of the histogram, one team, chunk by chunk, as the HIP
+ * scan_bins: the run starts twice (offsets for the accumulate, cursors for
+ * assign_slots), the counts, and the histogram zeroed behind the read. */
+inline void scan_bins(int* hist, int* offsets, int* cursors, int* run_len, int n_bins) {
+#pragma omp target teams num_teams(1) thread_limit(kScanThreads) \
+    is_device_ptr(hist, offsets, cursors, run_len)
   {
-    int buf[kScanThreads];
-    int prev[kScanThreads];
-    int carry = 0;
-
-    for (int base = 0; base < n_bins; base += kScanThreads) {
-      #pragma omp parallel for
-      for (int t = 0; t < kScanThreads; ++t)
-        buf[t] = (base + t < n_bins) ? hist[base + t] : 0;
-
-      for (int off = 1; off < kScanThreads; off <<= 1) {
-        #pragma omp parallel for
-        for (int t = 0; t < kScanThreads; ++t)
-          prev[t] = (t >= off) ? buf[t - off] : 0;
-        #pragma omp parallel for
-        for (int t = 0; t < kScanThreads; ++t) buf[t] += prev[t];
-      }
-
-      #pragma omp parallel for
-      for (int t = 0; t < kScanThreads; ++t) {
+    static int buf[kScanThreads];
+#pragma omp allocate(buf) allocator(omp_pteam_mem_alloc)
+    static int carry;
+#pragma omp allocate(carry) allocator(omp_pteam_mem_alloc)
+#pragma omp parallel num_threads(kScanThreads)
+    {
+      const int t = omp_get_thread_num();
+      if (t == 0) carry = 0;
+      openmp_backend::block_sync();
+      for (int base = 0; base < n_bins; base += kScanThreads) {
         const int i = base + t;
-        if (i >= n_bins) continue;
-        const int v = hist[i];
-        const int excl = carry + buf[t] - v;  /* inclusive -> exclusive */
-        offsets[i] = excl;
-        cursors[i] = excl;
-        run_len[i] = v;
-        hist[i]    = 0;
+        const int v = (i < n_bins) ? hist[i] : 0;
+        buf[t] = v;
+        openmp_backend::block_sync();
+        for (int off = 1; off < kScanThreads; off <<= 1) {
+          const int x = (t >= off) ? buf[t - off] : 0;
+          openmp_backend::block_sync();
+          buf[t] += x;
+          openmp_backend::block_sync();
+        }
+        if (i < n_bins) {
+          const int excl = carry + buf[t] - v;  /* inclusive -> exclusive */
+          offsets[i] = excl;
+          cursors[i] = excl;
+          run_len[i] = v;
+          hist[i]    = 0;
+        }
+        openmp_backend::block_sync();
+        if (t == kScanThreads - 1) carry += buf[kScanThreads - 1];
+        openmp_backend::block_sync();
       }
-      carry += buf[kScanThreads - 1];
     }
   }
 }
 
-/* Where each particle goes: the atomic captures the cursor before the increment,
- * so an element's run is packed densely in an unspecified order. */
+/* Where each particle goes; with idx_dst, the index idx_src rides along
+ * (idx_dst[slot] = idx_src[j]). */
 inline void assign_slots(const int* i_elm, std::size_t n, int n_bins, int* cursors,
-                         std::int32_t* dst_slot) {
-  #pragma omp target teams distribute parallel for is_device_ptr(i_elm, cursors, dst_slot)
-  for (std::size_t j = 0; j < n; ++j) {
-    const int b = bin_of(i_elm[j], n_bins);
-    int pos;
-    #pragma omp atomic capture
-    { pos = cursors[b]; cursors[b] += 1; }
-    dst_slot[j] = static_cast<std::int32_t>(pos);
-  }
+                         std::int32_t* dst_slot, std::int32_t* idx_dst = nullptr,
+                         const std::int32_t* idx_src = nullptr) {
+  sort_detail::bin_groups<sort_detail::kSlot>(i_elm, n, n_bins, cursors, dst_slot, idx_dst, idx_src,
+                                              nullptr, nullptr, nullptr);
+}
+
+/* assign_slots and jgx_c_scatter in one launch: record j of the packed block src
+ * goes to its slot in dst as soon as the slot is known; the index rides along. */
+inline void assign_scatter(const int* i_elm, std::size_t n, int n_bins, int* cursors,
+                           void* dst, const void* src, const jgx_record_desc& desc,
+                           std::int32_t* idx_dst, const std::int32_t* idx_src) {
+  sort_detail::bin_groups<sort_detail::kSlot>(i_elm, n, n_bins, cursors, nullptr, idx_dst, idx_src,
+                                              openmp_backend::device_plan(desc, n),
+                                              static_cast<char*>(dst), static_cast<const char*>(src));
+}
+
+/* An index-only sort: perm[slot] = j, the particles in bin order. */
+inline void assign_perm(const int* i_elm, std::size_t n, int n_bins, int* cursors,
+                        std::int32_t* perm) {
+  sort_detail::bin_groups<sort_detail::kPerm>(i_elm, n, n_bins, cursors, perm, nullptr, nullptr,
+                                              nullptr, nullptr, nullptr);
 }
 
 /* An index rides the same permutation as the record it belongs to. */
 inline void scatter_index(std::int32_t* dst, const std::int32_t* src,
                           const std::int32_t* dst_slot, std::size_t n) {
-  #pragma omp target teams distribute parallel for is_device_ptr(dst, src, dst_slot)
+  const int grid = static_cast<int>((n + 255) / 256);
+#pragma omp target teams distribute parallel for num_teams(grid) thread_limit(256) \
+    is_device_ptr(dst, src, dst_slot)
   for (std::size_t j = 0; j < n; ++j) dst[dst_slot[j]] = src[j];
 }
 
 inline void iota_index(std::int32_t* v, std::size_t n) {
-  #pragma omp target teams distribute parallel for is_device_ptr(v)
+  const int grid = static_cast<int>((n + 255) / 256);
+#pragma omp target teams distribute parallel for num_teams(grid) thread_limit(256) is_device_ptr(v)
   for (std::size_t j = 0; j < n; ++j) v[j] = static_cast<std::int32_t>(j);
 }
 

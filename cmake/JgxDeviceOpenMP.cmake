@@ -41,11 +41,21 @@ elseif(JGX_DEVICE_ARCH MATCHES "^gfx[0-9a-z]+$")
   get_filename_component(_jgx_omp_llvm "${_jgx_omp_llvm}" DIRECTORY)
   set(_jgx_omp_gpu "--offload-arch=${JGX_DEVICE_ARCH}")
 
-  set(JGX_OPENMP_COMPILE_FLAGS -std=c++20 -O3 -fPIC -fopenmp ${_jgx_omp_gpu}
+  # The kernels run on the device only, without thread state or nested
+  # parallelism: the device runtime's bookkeeping is compiled out. CUDA mode:
+  # a function's locals stay private to its thread; otherwise clang globalizes
+  # every local whose address escapes into the device heap (128-784 B per
+  # thread in the push and stage, and a fault where no heap is provisioned).
+  # Team memory is explicit (omp_pteam_mem_alloc).
+  set(_jgx_omp_rt -fopenmp-offload-mandatory -fopenmp-assume-no-thread-state
+    -fopenmp-assume-no-nested-parallelism -fopenmp-cuda-mode)
+  set(JGX_OPENMP_COMPILE_FLAGS -std=c++20 -O3 -fPIC -fopenmp ${_jgx_omp_gpu} ${_jgx_omp_rt}
+    -DJGX_OPENMP_AMD
     # Contraction as clang applies it to the HIP backend's device code, and
     # sums in source order.
     -ffp-contract=fast-honor-pragmas -fno-vectorize -fno-slp-vectorize)
-  set(JGX_OPENMP_LINK_FLAGS -shared -fopenmp ${_jgx_omp_gpu}
+  # The device code is generated at the link.
+  set(JGX_OPENMP_LINK_FLAGS -shared -O3 -fopenmp ${_jgx_omp_gpu} ${_jgx_omp_rt}
     "-Wl,-rpath,${_jgx_omp_llvm}/lib" -Wl,-Bsymbolic -Wl,--exclude-libs,ALL)
 
 else()
@@ -53,6 +63,15 @@ else()
     "JGX_DEVICE=openmp supports one NVIDIA sm_NN or AMD gfxNNNN architecture, "
     "not '${JGX_DEVICE_ARCH}'")
 endif()
+
+# Appended to the compile and the link, e.g. -ffp-contract=off for a bitwise
+# comparison, or -Rpass-analysis=kernel-resource-usage at the link.
+set(JGX_OPENMP_EXTRA_FLAGS "" CACHE STRING "Extra flags for the OpenMP offload compiler")
+set(JGX_OPENMP_EXTRA_LINK_FLAGS "" CACHE STRING "Extra flags for the OpenMP offload link")
+separate_arguments(_jgx_omp_extra UNIX_COMMAND "${JGX_OPENMP_EXTRA_FLAGS}")
+separate_arguments(_jgx_omp_extra_link UNIX_COMMAND "${JGX_OPENMP_EXTRA_LINK_FLAGS}")
+list(APPEND JGX_OPENMP_COMPILE_FLAGS ${_jgx_omp_extra})
+list(APPEND JGX_OPENMP_LINK_FLAGS ${_jgx_omp_extra} ${_jgx_omp_extra_link})
 
 set(JGX_DEVICE_SOURCES
   "jgx/cpp/backends/openmp/jgx_backend_openmp.openmp.cpp"

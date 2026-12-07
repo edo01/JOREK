@@ -1,7 +1,7 @@
 /* particles/mod_runaway_evolution/runaway_evolution_folded.h -- the pieces of the
  * device runaway-electron kernel that do not depend on the backend: the folded
  * field evaluation, the element slots, the geometry rows, the Newton field set and
- * the push's four stages. The HIP launcher and the alpaka units include it; the
+ * the push's four stages. Every backend's launcher includes it; the
  * kernels, the block-level bookkeeping (vote, scan, barriers) and the atomics are
  * each backend's.
  */
@@ -16,7 +16,26 @@
 
 #include <cstddef>
 
+/* The vendor and the compilation pass, whichever compiler builds the backend:
+ * HIP, and Kokkos and alpaka on HIP, say it with the HIP macros; OpenMP offload
+ * with its device target (clang) or not at all (nvc++, one pass for both). */
+#if defined(__HIP_PLATFORM_AMD__) || defined(JGX_OPENMP_AMD)
+#define JGX_RE_AMD 1
+#endif
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__) || \
+    (defined(JGX_DEVICE_OPENMP) && (defined(__AMDGCN__) || defined(__NVPTX__) || defined(__NVCOMPILER)))
+#define JGX_RE_DEVICE_PASS 1
+#endif
+#if defined(JGX_RE_AMD) && defined(JGX_RE_DEVICE_PASS)
+#define JGX_RE_AMD_DEVICE 1
+#endif
+
 namespace re_device {
+
+#if defined(JGX_DEVICE_OPENMP)
+/* The vertex indices' load, as HIP's vector type. */
+struct alignas(16) int4 { int x, y, z, w; };
+#endif
 
 /* Same switch as the host shim: find_RZ_nearby takes the DEBUG build as a
  * template parameter rather than reading the preprocessor itself. */
@@ -76,7 +95,7 @@ constexpr int kShVW = (kNVar) | 1;
  * one harmonic per thread is faster.
  */
 constexpr int      kNM        = kNDeg * kNVtx;
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(JGX_RE_AMD)
 constexpr int      kKT        = 1;
 #else
 constexpr int      kKT        = kNTor >= 15 ? 2 : 1;
@@ -155,7 +174,7 @@ using nd_set_t = decltype(fields_set::node_list);
 
 /* LDS-qualified pointers on AMD: a read through a generic pointer compiles to
  * flat_load, which waits on the vector-memory counter. */
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+#if defined(JGX_RE_AMD_DEVICE)
 #define JGX_LDS __attribute__((address_space(3)))
 #else
 #define JGX_LDS
@@ -180,7 +199,7 @@ JGX_HD inline void folded_walk(const Src& src, const double s, const double t,
       R += xR * h;   R_s += xR * hs;  R_t += xR * ht;
       Z += xZ * h;   Z_s += xZ * hs;  Z_t += xZ * ht;
       body(vh, kf, sz, h, hs, ht);
-#if defined(__HIP_PLATFORM_AMD__) && defined(__HIP_DEVICE_COMPILE__)
+#if defined(JGX_RE_AMD_DEVICE)
       __asm__ __volatile__("" ::: "memory");
 #endif
     }
@@ -487,7 +506,7 @@ struct fields_stg {
   JGX_HD void calc_B_reduced(const double, const std::size_t ie,
                              const double s, const double t, const double phi,
                              OutView B) const {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(JGX_RE_DEVICE_PASS)
     eval_slot(vote, sl, j, f, ie, [&](const auto& src) { folded_B(src, s, t, phi, B, col); });
 #else
     (void)ie; (void)s; (void)t; (void)phi; (void)B;   /* device kernels only */
@@ -507,7 +526,7 @@ struct fields_s2a {
   JGX_HD void calc_EBpsiU_reduced(const double, const std::size_t ie,
                                   const double s, const double t, const double phi,
                                   OutView E, OutView B, double& psi, double& U) const {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(JGX_RE_DEVICE_PASS)
     eval_slot(vote, sl, j, f, ie, [&](const auto& src) {
       folded_EB(src, f.interp, s, t, phi, E, B, psi, U, col);
     });
@@ -586,7 +605,7 @@ struct defer_queue {
  * each pair from one sincos: the values cos and sin give. */
 template<class View>
 JGX_HD inline void acc_modes(const double phi, View HZ) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#if defined(JGX_RE_DEVICE_PASS)
   for (int i = 1; i <= kNMode; ++i) {
     const double phase = static_cast<double>(JGX_N_PERIOD*i)*phi;
     double s, c;
