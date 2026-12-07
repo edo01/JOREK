@@ -16,175 +16,17 @@
       }
     },
     {
-      "name": "pitagora-intel",
-      "inherits": "base",
-      "displayName": "Pitagora CPU - Intel oneAPI + MKL + STRUMPACK",
-      "description": "Requires: module load intel-oneapi-mpi intel-oneapi-compilers intel-oneapi-mkl/2024.0.0--intel-oneapi-mpi--2021.12.1 hdf5/1.14.3--intel-oneapi-mpi--2021.12.1--oneapi--2024.1.0 cmake",
-      "cacheVariables": {
-        "CMAKE_Fortran_COMPILER": "mpiifx",
-        "CMAKE_C_COMPILER": "mpiicx",
-        "CMAKE_CXX_COMPILER": "mpiicpx",
-        "CMAKE_Fortran_FLAGS": "-mcmodel=medium -march=skylake-avx512 -axCORE-AVX512",
-        "CMAKE_C_FLAGS": "-mcmodel=medium -march=skylake-avx512 -axCORE-AVX512",
-        "CMAKE_CXX_FLAGS": "-mcmodel=medium -march=skylake-avx512 -axCORE-AVX512",
-        "JOREK_USE_MKL": "ON",
-        "JOREK_USE_STRUMPACK": "ON",
-        "JOREK_USE_MUMPS": "OFF",
-        "JOREK_USE_PASTIX": "OFF",
-        "JOREK_USE_HDF5": "ON",
-        "JOREK_USE_FFTW": "ON",
-        "JOREK_USE_BLOCK": "ON",
-        "JOREK_LIB_DIR": "/pitagora_work/FUPA2_REDISMHD/JOREK_LIBRARIES/libraries_recompile_amd",
-        "STRUMPACK_ROOT": "/pitagora_work/FUPA2_REDISMHD/JOREK_LIBRARIES/libraries_recompile_amd/STRUMPACK/install",
-        "METIS_ROOT": "/pitagora_work/FUPA2_REDISMHD/JOREK_LIBRARIES/libraries_recompile_amd/METIS/install",
-        "PARMETIS_ROOT": "/pitagora_work/FUPA2_REDISMHD/JOREK_LIBRARIES/libraries_recompile_amd/ParMETIS/install",
-        "GKLIB_ROOT": "/pitagora_work/FUPA2_REDISMHD/JOREK_LIBRARIES/libraries_recompile_amd/GKlib/install"
-      }
-    },
-    {
-      "name": "pitagora-intel-debug",
-      "inherits": "pitagora-intel",
-      "displayName": "Pitagora CPU - Intel oneAPI, debug build",
+      "name": "debug",
+      "hidden": true,
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug"
       }
     },
     {
-      "name": "pitagora-gpu-hip",
-      "inherits": "pitagora-intel",
-      "displayName": "Pitagora GPU - Intel oneAPI plus the HIP backend (H100)",
-      "description": "Requires the pitagora-intel modules and the hip library to be installed.",
-      "cacheVariables": {
-        "JGX_DEVICE": "hip",
-        "JGX_DEVICE_ARCH": "sm_90",
-        "CMAKE_CUDA_FLAGS": "-Xcompiler=-mcmodel=medium"
-      }
-    },
-    {
-      "name": "pitagora-gpu-kokkos",
-      "inherits": "pitagora-intel",
-      "displayName": "Pitagora GPU - Intel oneAPI plus the Kokkos backend (H100)",
-      "description": "Requires the pitagora-intel modules, cuda and Kokkos 5 (CUDA, sm_90, relocatable device code) on CMAKE_PREFIX_PATH.",
-      "cacheVariables": {
-        "JGX_DEVICE": "kokkos",
-        "JGX_DEVICE_ARCH": "sm_90",
-        "CMAKE_CUDA_FLAGS": "-Xcompiler=-mcmodel=medium"
-      }
-    },
-    {
-      "name": "pitagora-gpu-alpaka",
-      "inherits": "pitagora-intel",
-      "displayName": "Pitagora GPU - Intel oneAPI plus the alpaka backend (H100)",
-      "description": "Requires the pitagora-intel modules, cuda and alpaka 3 on CMAKE_PREFIX_PATH.",
-      "cacheVariables": {
-        "JGX_DEVICE": "alpaka",
-        "JGX_DEVICE_ARCH": "sm_90",
-        "CMAKE_CUDA_FLAGS": "-Xcompiler=-mcmodel=medium"
-      }
-    },
-    {
-      "name": "pitagora-gpu-cuda",
-      "inherits": "pitagora-intel",
-      "displayName": "Pitagora GPU - Intel oneAPI plus the native CUDA backend (H100)",
-      "description": "Requires the pitagora-intel modules and the cuda module.",
-      "cacheVariables": {
-        "JGX_DEVICE": "cuda",
-        "JGX_DEVICE_ARCH": "sm_90",
-        "CMAKE_CUDA_FLAGS": "-Xcompiler=-mcmodel=medium"
-      }
-    },
-    {
-      "name": "pitagora-gpu-openmp",
-      "inherits": "pitagora-intel",
-      "displayName": "Pitagora GPU - Intel oneAPI plus the OpenMP offload backend (H100)",
-      "description": "Requires the pitagora-intel modules and nvhpc (nvc++) on PATH.",
-      "cacheVariables": {
-        "JGX_DEVICE": "openmp",
-        "JGX_DEVICE_ARCH": "sm_90"
-      }
-    },
-    {
-      "name": "viper-intel",
+      "name": "intel-oneapi",
+      "hidden": true,
       "inherits": "base",
-      "displayName": "Viper CPU - Intel oneAPI + MKL + STRUMPACK (AMD Genoa/Zen4)",
-      "description": "Requires: module purge && module load intel/2025.3 impi/2021.17 mkl/2025.3 hdf5-mpi/2.0.0 fftw-mpi/3.3.10 cmake",
-      "cacheVariables": {
-        "CMAKE_Fortran_COMPILER": "mpiifx",
-        "CMAKE_C_COMPILER": "mpiicx",
-        "CMAKE_CXX_COMPILER": "mpiicpx",
-        "CMAKE_Fortran_FLAGS": "-mcmodel=medium -march=znver4",
-        "CMAKE_C_FLAGS": "-mcmodel=medium -march=znver4",
-        "CMAKE_CXX_FLAGS": "-mcmodel=medium -march=znver4",
-        "JOREK_USE_MKL": "ON",
-        "JOREK_USE_STRUMPACK": "ON",
-        "JOREK_USE_MUMPS": "OFF",
-        "JOREK_USE_PASTIX": "OFF",
-        "JOREK_USE_HDF5": "ON",
-        "JOREK_USE_FFTW": "ON",
-        "JOREK_USE_BLOCK": "ON",
-        "JOREK_LIB_DIR": "/u/edocarr/libs/intel_25_03/",
-        "STRUMPACK_ROOT": "/u/edocarr/libs/intel_25_03/STRUMPACK/install",
-        "METIS_ROOT": "/u/edocarr/libs/intel_25_03/METIS/install",
-        "PARMETIS_ROOT": "/u/edocarr/libs/intel_25_03/ParMETIS/install",
-        "GKLIB_ROOT": "/u/edocarr/libs/intel_25_03/GKlib/install"
-      }
-    },
-    {
-      "name": "viper-intel-debug",
-      "inherits": "viper-intel",
-      "displayName": "Viper CPU - Intel oneAPI, debug build",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
-      }
-    },
-    {
-      "name": "viper-gpu-hip",
-      "inherits": "viper-intel",
-      "displayName": "Viper GPU - Intel oneAPI plus the JGX HIP backend (MI300A)",
-      "description": "Requires the intel modules and rocm",
-      "cacheVariables": {
-        "JGX_DEVICE": "hip",
-        "JGX_DEVICE_ARCH": "gfx942",
-        "CMAKE_HIP_FLAGS": "-Xarch_host -mcmodel=medium"
-      }
-    },
-    {
-      "name": "viper-gpu-kokkos",
-      "inherits": "viper-intel",
-      "displayName": "Viper GPU - Intel oneAPI plus the Kokkos backend (MI300A)",
-      "description": "Requires the intel modules, rocm and Kokkos 5 (HIP, gfx942, relocatable device code) on CMAKE_PREFIX_PATH.",
-      "cacheVariables": {
-        "JGX_DEVICE": "kokkos",
-        "JGX_DEVICE_ARCH": "gfx942",
-        "CMAKE_HIP_FLAGS": "-Xarch_host -mcmodel=medium"
-      }
-    },
-    {
-      "name": "viper-gpu-alpaka",
-      "inherits": "viper-intel",
-      "displayName": "Viper GPU - Intel oneAPI plus the alpaka backend (MI300A)",
-      "description": "Requires the intel modules, rocm and alpaka 3 on CMAKE_PREFIX_PATH.",
-      "cacheVariables": {
-        "JGX_DEVICE": "alpaka",
-        "JGX_DEVICE_ARCH": "gfx942",
-        "CMAKE_HIP_FLAGS": "-Xarch_host -mcmodel=medium"
-      }
-    },
-    {
-      "name": "viper-gpu-openmp",
-      "inherits": "viper-intel",
-      "displayName": "Viper GPU - Intel oneAPI plus the OpenMP offload backend (MI300A)",
-      "description": "Requires the intel modules and rocm (ROCm's clang++ as the offload compiler).",
-      "cacheVariables": {
-        "JGX_DEVICE": "openmp",
-        "JGX_DEVICE_ARCH": "gfx942"
-      }
-    },
-    {
-      "name": "tok-intel",
-      "inherits": "base",
-      "displayName": "TOK CPU - Intel oneAPI + MKL + STRUMPACK (IPP Garching)",
-      "description": "Requires: module purge && module load intel/2025.1 impi/2021.15 mkl fftw-mpi hdf5-mpi cmake",
+      "description": "Intel oneAPI + MKL + STRUMPACK. The library roots default to $env{JOREK_LIBDIR}/<lib>/install.",
       "cacheVariables": {
         "CMAKE_Fortran_COMPILER": "mpiifx",
         "CMAKE_C_COMPILER": "mpiicx",
@@ -199,117 +41,223 @@
         "JOREK_USE_HDF5": "ON",
         "JOREK_USE_FFTW": "ON",
         "JOREK_USE_BLOCK": "ON",
-        "JOREK_LIB_DIR": "/tokp/work/mhoelzl/bin-of-ihol/intel",
-        "STRUMPACK_ROOT": "/tokp/work/mhoelzl/bin-of-ihol/intel/STRUMPACK-7.1.3/install",
-        "METIS_ROOT": "/tokp/work/mhoelzl/bin-of-ihol/intel/metis_git/install",
-        "PARMETIS_ROOT": "/tokp/work/mhoelzl/bin-of-ihol/intel/ParMETIS_git/install",
-        "GKLIB_ROOT": "/tokp/work/mhoelzl/bin-of-ihol/intel/GKlib_git/install"
+        "JOREK_LIB_DIR": "$env{JOREK_LIBDIR}",
+        "STRUMPACK_ROOT": "$env{JOREK_LIBDIR}/STRUMPACK/install",
+        "METIS_ROOT": "$env{JOREK_LIBDIR}/METIS/install",
+        "PARMETIS_ROOT": "$env{JOREK_LIBDIR}/ParMETIS/install",
+        "GKLIB_ROOT": "$env{JOREK_LIBDIR}/GKlib/install"
       }
     },
     {
-      "name": "tok-intel-debug",
-      "inherits": "tok-intel",
-      "displayName": "TOK CPU - Intel oneAPI, debug build",
+      "name": "nvidia-h100",
+      "hidden": true,
+      "description": "NVIDIA H100 (sm_90)",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug"
+        "JGX_DEVICE_ARCH": "sm_90",
+        "CMAKE_CUDA_FLAGS": "-Xcompiler=-mcmodel=medium"
       }
+    },
+    {
+      "name": "amd-mi300a",
+      "hidden": true,
+      "description": "AMD MI300A (gfx942)",
+      "cacheVariables": {
+        "JGX_DEVICE_ARCH": "gfx942",
+        "CMAKE_HIP_FLAGS": "-Xarch_host -mcmodel=medium"
+      }
+    },
+    {
+      "name": "jgx-hip",
+      "hidden": true,
+      "cacheVariables": {
+        "JGX_DEVICE": "hip"
+      }
+    },
+    {
+      "name": "jgx-alpaka",
+      "hidden": true,
+      "cacheVariables": {
+        "JGX_DEVICE": "alpaka"
+      }
+    },
+    {
+      "name": "jgx-kokkos",
+      "hidden": true,
+      "cacheVariables": {
+        "JGX_DEVICE": "kokkos"
+      }
+    },
+    {
+      "name": "jgx-openmp",
+      "hidden": true,
+      "cacheVariables": {
+        "JGX_DEVICE": "openmp"
+      }
+    },
+    {
+      "name": "jgx-openmp-nvhpc",
+      "hidden": true,
+      "inherits": "jgx-openmp",
+      "description": "nvc++ needs a register cap: at its default the first launch with team memory aborts.",
+      "cacheVariables": {
+        "JGX_OPENMP_EXTRA_FLAGS": "-gpu=maxregcount:128"
+      }
+    },
+    {
+      "name": "cpu",
+      "inherits": [
+        "intel-oneapi"
+      ],
+      "displayName": "JOREK, CPU only, no device backend",
+      "description": "Requires: the Intel oneAPI modules, HDF5, FFTW, JOREK_LIBDIR set to the STRUMPACK/METIS/ParMETIS/GKlib install."
+    },
+    {
+      "name": "cpu-debug",
+      "inherits": [
+        "debug",
+        "cpu"
+      ],
+      "displayName": "JOREK, CPU only, debug build"
+    },
+    {
+      "name": "gpu-hip-nvidia",
+      "inherits": [
+        "intel-oneapi",
+        "nvidia-h100",
+        "jgx-hip"
+      ],
+      "displayName": "JOREK, hip backend on NVIDIA H100",
+      "description": "Requires: the Intel oneAPI modules, HDF5, FFTW, JOREK_LIBDIR set to the STRUMPACK/METIS/ParMETIS/GKlib install, and HIP (ROCm; on NVIDIA HIP on top of CUDA)."
+    },
+    {
+      "name": "gpu-alpaka-nvidia",
+      "inherits": [
+        "intel-oneapi",
+        "nvidia-h100",
+        "jgx-alpaka"
+      ],
+      "displayName": "JOREK, alpaka backend on NVIDIA H100",
+      "description": "Requires: the Intel oneAPI modules, HDF5, FFTW, JOREK_LIBDIR set to the STRUMPACK/METIS/ParMETIS/GKlib install, and alpaka 3 on CMAKE_PREFIX_PATH."
+    },
+    {
+      "name": "gpu-kokkos-nvidia",
+      "inherits": [
+        "intel-oneapi",
+        "nvidia-h100",
+        "jgx-kokkos"
+      ],
+      "displayName": "JOREK, kokkos backend on NVIDIA H100",
+      "description": "Requires: the Intel oneAPI modules, HDF5, FFTW, JOREK_LIBDIR set to the STRUMPACK/METIS/ParMETIS/GKlib install, and Kokkos 5 with relocatable device code on CMAKE_PREFIX_PATH."
+    },
+    {
+      "name": "gpu-openmp-nvidia",
+      "inherits": [
+        "intel-oneapi",
+        "nvidia-h100",
+        "jgx-openmp-nvhpc"
+      ],
+      "displayName": "JOREK, openmp backend on NVIDIA H100",
+      "description": "Requires: the Intel oneAPI modules, HDF5, FFTW, JOREK_LIBDIR set to the STRUMPACK/METIS/ParMETIS/GKlib install, and the offload compiler on PATH (nvc++ on NVIDIA, ROCm clang on AMD)."
+    },
+    {
+      "name": "gpu-hip-amd",
+      "inherits": [
+        "intel-oneapi",
+        "amd-mi300a",
+        "jgx-hip"
+      ],
+      "displayName": "JOREK, hip backend on AMD MI300A",
+      "description": "Requires: the Intel oneAPI modules, HDF5, FFTW, JOREK_LIBDIR set to the STRUMPACK/METIS/ParMETIS/GKlib install, and HIP (ROCm; on NVIDIA HIP on top of CUDA)."
+    },
+    {
+      "name": "gpu-alpaka-amd",
+      "inherits": [
+        "intel-oneapi",
+        "amd-mi300a",
+        "jgx-alpaka"
+      ],
+      "displayName": "JOREK, alpaka backend on AMD MI300A",
+      "description": "Requires: the Intel oneAPI modules, HDF5, FFTW, JOREK_LIBDIR set to the STRUMPACK/METIS/ParMETIS/GKlib install, and alpaka 3 on CMAKE_PREFIX_PATH."
+    },
+    {
+      "name": "gpu-kokkos-amd",
+      "inherits": [
+        "intel-oneapi",
+        "amd-mi300a",
+        "jgx-kokkos"
+      ],
+      "displayName": "JOREK, kokkos backend on AMD MI300A",
+      "description": "Requires: the Intel oneAPI modules, HDF5, FFTW, JOREK_LIBDIR set to the STRUMPACK/METIS/ParMETIS/GKlib install, and Kokkos 5 with relocatable device code on CMAKE_PREFIX_PATH."
+    },
+    {
+      "name": "gpu-openmp-amd",
+      "inherits": [
+        "intel-oneapi",
+        "amd-mi300a",
+        "jgx-openmp"
+      ],
+      "displayName": "JOREK, openmp backend on AMD MI300A",
+      "description": "Requires: the Intel oneAPI modules, HDF5, FFTW, JOREK_LIBDIR set to the STRUMPACK/METIS/ParMETIS/GKlib install, and the offload compiler on PATH (nvc++ on NVIDIA, ROCm clang on AMD)."
     }
   ],
   "buildPresets": [
     {
-      "name": "pitagora-intel",
-      "configurePreset": "pitagora-intel",
+      "name": "cpu",
+      "configurePreset": "cpu",
       "jobs": 16
     },
     {
-      "name": "pitagora-intel-most",
-      "configurePreset": "pitagora-intel",
+      "name": "cpu-debug",
+      "configurePreset": "cpu-debug",
+      "jobs": 16
+    },
+    {
+      "name": "cpu-most",
+      "configurePreset": "cpu",
       "displayName": "Main solver plus the regression-tested diagnostics",
-      "targets": ["most"],
+      "targets": [
+        "most"
+      ],
       "jobs": 16
     },
     {
-      "name": "pitagora-intel-debug",
-      "configurePreset": "pitagora-intel-debug",
+      "name": "gpu-hip-nvidia",
+      "configurePreset": "gpu-hip-nvidia",
       "jobs": 16
     },
     {
-      "name": "pitagora-gpu-hip",
-      "configurePreset": "pitagora-gpu-hip",
+      "name": "gpu-alpaka-nvidia",
+      "configurePreset": "gpu-alpaka-nvidia",
       "jobs": 16
     },
     {
-      "name": "pitagora-gpu-kokkos",
-      "configurePreset": "pitagora-gpu-kokkos",
+      "name": "gpu-kokkos-nvidia",
+      "configurePreset": "gpu-kokkos-nvidia",
       "jobs": 16
     },
     {
-      "name": "pitagora-gpu-alpaka",
-      "configurePreset": "pitagora-gpu-alpaka",
+      "name": "gpu-openmp-nvidia",
+      "configurePreset": "gpu-openmp-nvidia",
       "jobs": 16
     },
     {
-      "name": "pitagora-gpu-cuda",
-      "configurePreset": "pitagora-gpu-cuda",
+      "name": "gpu-hip-amd",
+      "configurePreset": "gpu-hip-amd",
       "jobs": 16
     },
     {
-      "name": "pitagora-gpu-openmp",
-      "configurePreset": "pitagora-gpu-openmp",
+      "name": "gpu-alpaka-amd",
+      "configurePreset": "gpu-alpaka-amd",
       "jobs": 16
     },
     {
-      "name": "viper-intel",
-      "configurePreset": "viper-intel",
+      "name": "gpu-kokkos-amd",
+      "configurePreset": "gpu-kokkos-amd",
       "jobs": 16
     },
     {
-      "name": "viper-intel-most",
-      "configurePreset": "viper-intel",
-      "displayName": "Main solver plus the regression-tested diagnostics",
-      "targets": ["most"],
-      "jobs": 16
-    },
-    {
-      "name": "viper-intel-debug",
-      "configurePreset": "viper-intel-debug",
-      "jobs": 16
-    },
-    {
-      "name": "viper-gpu-hip",
-      "configurePreset": "viper-gpu-hip",
-      "jobs": 16
-    },
-    {
-      "name": "viper-gpu-kokkos",
-      "configurePreset": "viper-gpu-kokkos",
-      "jobs": 16
-    },
-    {
-      "name": "viper-gpu-alpaka",
-      "configurePreset": "viper-gpu-alpaka",
-      "jobs": 16
-    },
-    {
-      "name": "viper-gpu-openmp",
-      "configurePreset": "viper-gpu-openmp",
-      "jobs": 16
-    },
-    {
-      "name": "tok-intel",
-      "configurePreset": "tok-intel",
-      "jobs": 16
-    },
-    {
-      "name": "tok-intel-most",
-      "configurePreset": "tok-intel",
-      "displayName": "Main solver plus the regression-tested diagnostics",
-      "targets": ["most"],
-      "jobs": 16
-    },
-    {
-      "name": "tok-intel-debug",
-      "configurePreset": "tok-intel-debug",
+      "name": "gpu-openmp-amd",
+      "configurePreset": "gpu-openmp-amd",
       "jobs": 16
     }
   ]

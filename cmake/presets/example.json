@@ -1,0 +1,29 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "mymachine-gpu-hip",
+      "inherits": "gpu-hip-amd",
+      "displayName": "My machine - JOREK with the HIP backend on AMD MI300A",
+      "description": "Requires: module load <compiler> <mpi> <mkl> <hdf5> <fftw> <rocm> cmake",
+      "environment": {
+        "JOREK_LIBDIR": "/path/to/jorek/libraries"
+      },
+      "cacheVariables": {
+        "CMAKE_Fortran_FLAGS": "-mcmodel=medium -march=znver4",
+        "CMAKE_C_FLAGS": "-mcmodel=medium -march=znver4",
+        "CMAKE_CXX_FLAGS": "-mcmodel=medium -march=znver4"
+      }
+    },
+    {
+      "name": "mymachine-gpu-kokkos",
+      "inherits": ["jgx-kokkos", "mymachine-gpu-hip"],
+      "displayName": "My machine - JOREK with the Kokkos backend on AMD MI300A",
+      "description": "As mymachine-gpu-hip, plus Kokkos 5 (HIP, relocatable device code) on CMAKE_PREFIX_PATH"
+    }
+  ],
+  "buildPresets": [
+    { "name": "mymachine-gpu-hip", "configurePreset": "mymachine-gpu-hip", "jobs": 16 },
+    { "name": "mymachine-gpu-kokkos", "configurePreset": "mymachine-gpu-kokkos", "jobs": 16 }
+  ]
+}
