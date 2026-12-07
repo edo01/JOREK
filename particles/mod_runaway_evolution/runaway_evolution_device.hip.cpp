@@ -51,24 +51,29 @@ using namespace re_device;
 
 /* Launch bounds of the per-particle kernels: the stage, the push's field kernels
  * (s2a, s2b) and its two searches (s1, s3). The second argument is the minimum
- * number of resident blocks per SM on NVIDIA, 4 blocks of 256 threads = 64
- * registers on an H100 (measured at n_tor = 15). On AMD it is the minimum number
- * of waves per SIMD, and the block size alone (0: no second argument) is what
- * removed the default 128-VGPR cap's spills on MI300A. The best cap depends on
- * the kernel, n_tor and the vendor (perfdb); none of them changes the results. */
+ * number of resident blocks per SM on NVIDIA: 4 blocks of 256 threads = 64
+ * registers, 2 = 128 registers on an H100. With the harmonics in registers the
+ * stage and the field kernels need 128 at n_tor >= 7 (their 2*kNMode doubles
+ * spill under 64: s2a 2.9x slower in alpaka and Kokkos, pitagora 11-09); the
+ * searches and every kernel at n_tor <= 3 run best at 64. On AMD it is the
+ * minimum number of waves per SIMD, and the block size alone (0: no second
+ * argument) is what removed the default 128-VGPR cap's spills on MI300A. None of
+ * them changes the results. */
 #if defined(__HIP_PLATFORM_AMD__)
 #define JGX_LB_DEFAULT 0
+#define JGX_LB_FIELD_DEFAULT 0
 #else
 #define JGX_LB_DEFAULT 4
+#define JGX_LB_FIELD_DEFAULT (JGX_N_TOR >= 7 ? 2 : 4)
 #endif
 #ifndef JGX_LB_STAGE
-#define JGX_LB_STAGE JGX_LB_DEFAULT
+#define JGX_LB_STAGE JGX_LB_FIELD_DEFAULT
 #endif
 #ifndef JGX_LB_PUSH
-#define JGX_LB_PUSH JGX_LB_DEFAULT
+#define JGX_LB_PUSH JGX_LB_FIELD_DEFAULT
 #endif
 #ifndef JGX_LB_NEWTON
-#define JGX_LB_NEWTON JGX_LB_PUSH
+#define JGX_LB_NEWTON JGX_LB_DEFAULT
 #endif
 #if JGX_LB_STAGE > 0
 #define JGX_BOUNDS_STAGE  __launch_bounds__(kBlock, JGX_LB_STAGE)
@@ -86,55 +91,12 @@ using namespace re_device;
 #define JGX_BOUNDS_NEWTON __launch_bounds__(kBlock)
 #endif
 
-/* Where the stage and s2a keep the toroidal harmonics.
- *
- * NVIDIA: in shared memory. Under the 64-register cap the 2*kNMode doubles (28
- * registers at n_tor = 15) would spill. Each thread owns column threadIdx.x of a
- * [k][kBlock] array in dynamic shared memory, so a warp reads 32 consecutive
- * doubles, conflict-free. It is written once per evaluation and read through
- * volatile, so the reads stay at their use instead of being hoisted back into
- * registers.
- *
- * AMD: in registers. No launch bound caps them there, and the column's 28 KB of
- * dynamic LDS held the stage and s2a to one block per CU at n_tor = 15 (MI300A:
- * -37 % on JET n_tor = 15 together with kKT = 1 and the LDS pointers). */
-#if defined(__HIP_PLATFORM_AMD__)
+/* The stage and s2a keep the toroidal harmonics in registers on every vendor
+ * (CLnc). The shared-memory column NVIDIA used before (CL) was at most 2-9 %
+ * faster on JET and 7-9 % slower on TM-ax (pitagora 11-09), and on AMD its 28 KB
+ * of LDS held the stage and s2a to one block per CU at n_tor = 15. */
 using harm_col = no_col;
-constexpr std::size_t kSmFld = 0;
 __device__ inline harm_col my_col() { return no_col{}; }
-#else
-/* One thread's column: element k at p[k*kBlock]. */
-struct sm_col {
-  double* p = nullptr;
-  JGX_HD void put(const int k, const double x) const { p[k * static_cast<int>(kBlock)] = x; }
-  JGX_HD double get(const int k) const {
-    return *static_cast<const volatile double*>(p + k * static_cast<int>(kBlock));
-  }
-};
-
-/* cos and sin of every mode in a column. */
-struct tor_modes_sm {
-  sm_col col;
-  JGX_HD tor_modes_sm(const double phi, const sm_col c) : col(c) {
-    for (int i = 1; i <= kNMode; ++i) {
-      const double phase = static_cast<double>(JGX_N_PERIOD*i)*phi;
-      col.put(2*i - 2, cos(phase));
-      col.put(2*i - 1, sin(phase));
-    }
-  }
-  JGX_HD double cm(const int i) const { return col.get(2*i - 2); }
-  JGX_HD double sm(const int i) const { return col.get(2*i - 1); }
-};
-
-JGX_HD inline tor_modes_sm make_modes(const double phi, const sm_col c) { return tor_modes_sm(phi, c); }
-
-using harm_col = sm_col;
-constexpr std::size_t kSmFld = std::size_t(kSmTorN) * kBlock * sizeof(double);
-__device__ inline harm_col my_col() {
-  extern __shared__ double jgx_smreg[];
-  return sm_col{jgx_smreg + threadIdx.x};
-}
-#endif
 
 /* The warp vote eval_slot takes. */
 struct warp_vote {
@@ -644,23 +606,6 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
   const defer_queue dq{dq_cnt.as<int>(), dq_list.as<int>(), dq_rz.as<double>(), n_particles};
   const unsigned grid_def = 4 * 132;
 
-  /* --- the stage's and s2a's shared columns of harmonics (NVIDIA; none on
-   * AMD), dynamic shared memory per block; past 48 KB a kernel has to opt in,
-   * static and dynamic together ------------------------------------------------ */
-  const std::size_t sm_fld = kSmFld;
-  {
-    static bool done = false;
-    if (!done && sm_fld > 0) {
-      done = true;
-      const auto opt_in = [](const void* k, const std::size_t b, const char* name) {
-        if (hipFuncSetAttribute(k, hipFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(b)) != hipSuccess)
-          std::fprintf(stderr, " jgx: shared-memory opt-in of %zu B failed for %s\n", b, name);
-      };
-      opt_in(reinterpret_cast<const void*>(&proj_stage_kernel), sm_fld, "proj_stage_kernel");
-      opt_in(reinterpret_cast<const void*>(&push_s2a_kernel),   sm_fld, "push_s2a_kernel");
-    }
-  }
-
   const unsigned grid_p = grid_for(n_particles, kBlock);
   const unsigned grid_e = static_cast<unsigned>(n_elements);
 
@@ -689,7 +634,7 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
     curr = part_set::from_soa(curr_base, *part_desc, n_particles);
 
     /* (3, 4) project: stage, then accumulate atomic-free */
-    proj_stage_kernel<<<grid_p, kBlock, sm_fld>>>(curr, f_stage, mass, time,
+    proj_stage_kernel<<<grid_p, kBlock>>>(curr, f_stage, mass, time,
                                           stg_Ppar.as<double>(),
                                           stg_Pperp.as<double>(),
                                           stg_jPhi.as<double>());
@@ -713,7 +658,7 @@ extern "C" void jgx_device_runaway_evolution_evolve_REs(
     assign_slots<<<grid_p, kBlock>>>(curr.i_elm.data, n_particles, n_bins,
                                      cursors.as<int>(), slot.as<std::int32_t>());
     perm_from_slot<<<grid_p, kBlock>>>(slot.as<std::int32_t>(), perm_buf.as<int>(), n_particles);
-    push_s2a_kernel<<<grid_p, kBlock, sm_fld>>>(curr, f_push, time, timestep,
+    push_s2a_kernel<<<grid_p, kBlock>>>(curr, f_push, time, timestep,
                                         car_E.as<double>(), car_B.as<double>(), perm_buf.as<int>());
     push_s2b_kernel<<<grid_p, kBlock>>>(curr, mass, timestep,
                                         car_xyz.as<double>(), car_sf.as<double>(),

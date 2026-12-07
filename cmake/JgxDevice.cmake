@@ -133,7 +133,8 @@ elseif(JGX_DEVICE STREQUAL "alpaka")
   set(_jgx_re "${CMAKE_CURRENT_SOURCE_DIR}/particles/mod_runaway_evolution")
   # alpaka has no launch bounds, so the register budget of the per-particle
   # kernels is a compile option of their units (runaway_evolution_alpaka.h):
-  # these three take JGX_ALPAKA_BOUND_OPTIONS, the others nothing.
+  # the stage and push units take JGX_ALPAKA_BOUND_OPTIONS, the search unit
+  # JGX_ALPAKA_SEARCH_OPTIONS, the others nothing.
   set(JGX_ALPAKA_BOUNDED_SOURCES
     "${_jgx_re}/runaway_evolution_stage.alpaka.cpp"
     "${_jgx_re}/runaway_evolution_push.alpaka.cpp"
@@ -148,18 +149,42 @@ elseif(JGX_DEVICE STREQUAL "alpaka")
     ${JGX_ALPAKA_BOUNDED_SOURCES})
   # The HIP launcher's defaults: on AMD the 256-thread block alone (without it
   # the compiler assumes 1024 threads and caps a thread at 128 VGPRs); on NVIDIA
-  # 4 blocks of 256 threads per SM, 64 registers.
+  # 64 registers (4 blocks of 256 threads per SM), except the stage and push
+  # units at n_tor >= 7: their harmonics live in registers and spill under 64
+  # (s2a 2.9x slower, pitagora 11-09), so they get 128. The search unit (s1, s3)
+  # stays at 64 at every n_tor; JGX_ALPAKA_SEARCH_OPTIONS overrides it.
   set(JGX_ALPAKA_BOUND_OPTIONS "" CACHE STRING
-    "alpaka: compile options of the stage, push and search units in place of launch bounds (empty: the vendor default)")
+    "alpaka: compile options of the stage and push units in place of launch bounds (empty: the vendor and n_tor default)")
+  set(JGX_ALPAKA_SEARCH_OPTIONS "" CACHE STRING
+    "alpaka: compile options of the search unit in place of launch bounds (empty: the vendor default)")
+  set(_jgx_ntor 0)
+  foreach(_d IN LISTS JGX_SETTINGS_DEFINES)
+    if(_d MATCHES "^JGX_N_TOR=([0-9]+)$")
+      set(_jgx_ntor "${CMAKE_MATCH_1}")
+    endif()
+  endforeach()
+  if(JGX_DEVICE_ARCH MATCHES "gfx")
+    set(_jgx_bound  "--gpu-max-threads-per-block=256")
+    set(_jgx_search "--gpu-max-threads-per-block=256")
+  elseif(_jgx_ntor GREATER_EQUAL 7)
+    set(_jgx_bound  "-maxrregcount=128")
+    set(_jgx_search "-maxrregcount=64")
+  else()
+    set(_jgx_bound  "-maxrregcount=64")
+    set(_jgx_search "-maxrregcount=64")
+  endif()
   if(JGX_ALPAKA_BOUND_OPTIONS)
     set(_jgx_bound "${JGX_ALPAKA_BOUND_OPTIONS}")
-  elseif(JGX_DEVICE_ARCH MATCHES "gfx")
-    set(_jgx_bound "--gpu-max-threads-per-block=256")
-  else()
-    set(_jgx_bound "-maxrregcount=64")
   endif()
-  set_source_files_properties(${JGX_ALPAKA_BOUNDED_SOURCES} PROPERTIES COMPILE_OPTIONS "${_jgx_bound}")
-  message(STATUS "JGX alpaka: stage/push/search units compiled with ${_jgx_bound}")
+  if(JGX_ALPAKA_SEARCH_OPTIONS)
+    set(_jgx_search "${JGX_ALPAKA_SEARCH_OPTIONS}")
+  endif()
+  set_source_files_properties("${_jgx_re}/runaway_evolution_stage.alpaka.cpp"
+                              "${_jgx_re}/runaway_evolution_push.alpaka.cpp"
+                              PROPERTIES COMPILE_OPTIONS "${_jgx_bound}")
+  set_source_files_properties("${_jgx_re}/runaway_evolution_search.alpaka.cpp"
+                              PROPERTIES COMPILE_OPTIONS "${_jgx_search}")
+  message(STATUS "JGX alpaka (n_tor ${_jgx_ntor}): stage/push units compiled with ${_jgx_bound}, search unit with ${_jgx_search}")
 else()
   set(JGX_DEVICE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/jgx/cpp/backends/hip/jgx_backend_hip.hip.cpp"

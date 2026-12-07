@@ -45,7 +45,27 @@ namespace kb = jgx::kokkos_backend;
  * launch wrapper costs registers (s2b: the same body is 75 VGPRs in a bare HIP
  * kernel, 122 under Kokkos), so where that would cost a wave against the HIP
  * kernel the bound restores HIP's occupancy. Measured on MI300A (JET, TM),
- * per n_tor: a bound that spills more than it gains is left at 0. */
+ * per n_tor: a bound that spills more than it gains is left at 0.
+ *
+ * On CUDA W is the minimum number of resident blocks per SM, as the HIP
+ * launcher's: 4 = 64 registers, 2 = 128 on an H100. The stage and the field
+ * kernels (s2a, s2b) keep the harmonics in registers and spill under 64 at
+ * n_tor >= 7 (s2a 3.1x slower, pitagora 11-09), so they get 2 there; the
+ * searches (PUSH: s1, s3) and every kernel at n_tor <= 3 get 4. */
+#if defined(KOKKOS_ENABLE_CUDA)
+#ifndef JGX_KK_WAVES_STAGE
+#define JGX_KK_WAVES_STAGE (JGX_N_TOR >= 7 ? 2 : 4)
+#endif
+#ifndef JGX_KK_WAVES_S2A
+#define JGX_KK_WAVES_S2A (JGX_N_TOR >= 7 ? 2 : 4)
+#endif
+#ifndef JGX_KK_WAVES_S2B
+#define JGX_KK_WAVES_S2B (JGX_N_TOR >= 7 ? 2 : 4)
+#endif
+#ifndef JGX_KK_WAVES_PUSH
+#define JGX_KK_WAVES_PUSH 4
+#endif
+#endif
 #ifndef JGX_KK_WAVES_STAGE
 #define JGX_KK_WAVES_STAGE ((JGX_N_TOR > 1 && JGX_N_TOR <= 3) ? 0 : 3)
 #endif
